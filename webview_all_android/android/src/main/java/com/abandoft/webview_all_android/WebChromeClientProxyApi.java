@@ -12,6 +12,7 @@ import android.webkit.GeolocationPermissions;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -19,6 +20,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
 import androidx.annotation.VisibleForTesting;
 import java.util.List;
 import java.util.Objects;
@@ -29,6 +31,10 @@ import java.util.Objects;
  * <p>Handles creating {@link WebChromeClient}s that intercommunicate with a paired Dart object.
  */
 public class WebChromeClientProxyApi extends PigeonApiWebChromeClient {
+  @Override
+  public void setPopupWindowPolicy(@NonNull WebChromeClientImpl instance, long policy) {
+    instance.denyPopupWindows = policy == 1;
+  }
   /**
    * Implementation of {@link WebChromeClient} that passes arguments of callback methods to Dart.
    */
@@ -46,6 +52,11 @@ public class WebChromeClientProxyApi extends PigeonApiWebChromeClient {
     /** Creates a {@link WebChromeClient} that passes arguments of callbacks methods to Dart. */
     public WebChromeClientImpl(@NonNull WebChromeClientProxyApi api) {
       this.api = api;
+    }
+
+    @Override
+    public void onReceivedTitle(@NonNull WebView view, @Nullable String title) {
+      api.onReceivedTitle(this, view, title != null ? title : "", reply -> null);
     }
 
     @Override
@@ -237,7 +248,13 @@ public class WebChromeClientProxyApi extends PigeonApiWebChromeClient {
    * window.
    */
   public static class SecureWebChromeClient extends WebChromeClient {
+    boolean denyPopupWindows = false;
     @Nullable WebViewClient webViewClient;
+
+    @Override
+    public void onCloseWindow(WebView window) {
+      BrowserOperations.windowCloseRequested(window);
+    }
 
     @Override
     public boolean onCreateWindow(
@@ -245,7 +262,12 @@ public class WebChromeClientProxyApi extends PigeonApiWebChromeClient {
         boolean isDialog,
         boolean isUserGesture,
         @NonNull Message resultMsg) {
-      return onCreateWindow(view, resultMsg, new WebView(view.getContext()));
+      if (denyPopupWindows)
+        return false;
+      Boolean handled = BrowserOperations.requestWindow(view, isDialog, isUserGesture, resultMsg);
+      if (handled != null)
+        return handled;
+      return onCreateWindow(view, resultMsg, null);
     }
 
     /**
@@ -276,6 +298,13 @@ public class WebChromeClientProxyApi extends PigeonApiWebChromeClient {
 
       final WebViewClient windowWebViewClient =
           new WebViewClient() {
+            @Override
+            @RequiresApi(26)
+            public boolean onRenderProcessGone(
+                WebView windowWebView, RenderProcessGoneDetail detail) {
+              return BrowserOperations.rendererGone(windowWebView, detail);
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(
                 @NonNull WebView windowWebView, @NonNull WebResourceRequest request) {

@@ -6,6 +6,7 @@ import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
 import 'platform_navigation_delegate.dart';
 import 'platform_proxy_controller.dart';
+import 'platform_webview_profile_manager.dart';
 import 'platform_webview_controller.dart';
 import 'platform_webview_cookie_manager.dart';
 import 'platform_webview_data_manager.dart';
@@ -53,6 +54,19 @@ abstract class WebViewPlatform extends PlatformInterface {
   /// Platforms that do not support proxy override should keep this default
   /// value and the default unimplemented [createPlatformProxyController].
   bool get supportsProxyOverride => false;
+
+  /// Modes the implementation can create. Runtime requirements are checked by
+  /// [getSessionCapabilities] and again by native creation.
+  Set<WebViewSessionMode> get supportedSessionModes => const {
+    WebViewSessionMode.shared,
+  };
+
+  /// Queries session support without creating a browsing controller.
+  Future<WebViewSessionCapabilities> getSessionCapabilities() async =>
+      WebViewSessionCapabilities(supportedModes: supportedSessionModes);
+
+  PlatformWebViewProfileManager createPlatformWebViewProfileManager() =>
+      PlatformWebViewProfileManager();
 
   /// Creates a new [PlatformWebViewCookieManager].
   ///

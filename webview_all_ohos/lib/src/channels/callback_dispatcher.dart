@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 
 import 'types.dart';
 import 'api_implementations.dart';
+import 'browser_events.dart';
 
 const String _channelName = 'com.abandoft.webview_all_ohos/callback_api';
 
@@ -48,9 +49,13 @@ class OhosWebViewCallbackDispatcher {
         );
         return null;
       case 'JavaScriptChannel.postMessage':
+        final Object? sourceUrl = args['sourceUrl'];
         apis.javaScriptChannelFlutterApi.postMessage(
           args.intValue('instanceId'),
           args.stringValue('message'),
+          sourceUrl: sourceUrl is String && sourceUrl.isNotEmpty
+              ? sourceUrl
+              : null,
         );
         return null;
       case 'WebViewClient.onPageStarted':
@@ -58,6 +63,12 @@ class OhosWebViewCallbackDispatcher {
           args.intValue('instanceId'),
           args.intValue('webViewInstanceId'),
           args.stringValue('url'),
+        );
+        return null;
+      case 'WebView.browserEvent':
+        await OhosBrowserEvents.dispatch(
+          args.intValue('webViewInstanceId'),
+          Map<Object?, Object?>.from(args['event']! as Map),
         );
         return null;
       case 'WebViewClient.onPageFinished':
@@ -141,6 +152,13 @@ class OhosWebViewCallbackDispatcher {
           args.stringValue('contentDisposition'),
           args.stringValue('mimetype'),
           args.intValue('contentLength'),
+        );
+        return null;
+      case 'WebChromeClient.onReceivedTitle':
+        apis.webChromeClientFlutterApi.onReceivedTitle(
+          args.intValue('instanceId'),
+          args.intValue('webViewInstanceId'),
+          args.stringValue('title'),
         );
         return null;
       case 'WebChromeClient.onProgressChanged':

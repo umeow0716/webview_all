@@ -1,10 +1,12 @@
 #include "webview/webview.h"
+#include <mutex>
 
 #include <wrl.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -22,12 +24,79 @@ using namespace Microsoft::WRL;
 namespace webview_all_windows {
 namespace {
 
-constexpr int64_t kOffscreenMargin = 1024;
-constexpr int64_t kMaximumSurfaceDimension = 16384;
+std::map<UINT_PTR, std::function<void()>> &WebviewTimers() {
+  static auto *timers = new std::map<UINT_PTR, std::function<void()>>();
+  return *timers;
+}
 
-bool IsLong(int64_t value) {
-  return value >= (std::numeric_limits<LONG>::min)() &&
-         value <= (std::numeric_limits<LONG>::max)();
+void CALLBACK WebviewTimerProc(HWND, UINT, UINT_PTR id, DWORD) {
+  auto &timers = WebviewTimers();
+  const auto found = timers.find(id);
+  if (found == timers.end())
+    return;
+  auto callback = std::move(found->second);
+  timers.erase(found);
+  KillTimer(nullptr, id);
+  callback();
+}
+
+UINT_PTR ScheduleWebviewTimeout(std::function<void()> callback,
+                                UINT delay_ms = 35000) {
+  const UINT_PTR id = SetTimer(nullptr, 0, delay_ms, WebviewTimerProc);
+  if (id != 0) WebviewTimers().emplace(id, std::move(callback));
+  return id;
+}
+
+void CancelWebviewTimeout(UINT_PTR id) {
+  if (id == 0)
+    return;
+  KillTimer(nullptr, id);
+  WebviewTimers().erase(id);
+}
+
+bool PrepareDownloadTarget(const std::string &requested,
+                           std::wstring &directory, std::wstring &temporary,
+                           std::wstring &target) {
+  if (requested.empty() || requested.find('\0') != std::string::npos)
+    return false;
+  const std::filesystem::path path =
+      std::filesystem::path(util::Utf16FromUtf8(requested)).lexically_normal();
+  if (!path.is_absolute() || !path.has_filename())
+    return false;
+  target = path.wstring();
+  // Publishing later also uses a non-replacing operation, closing the race
+  // between selecting a filename and finishing the download.
+  if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+    return false;
+  const DWORD attributes = GetFileAttributesW(path.parent_path().c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES ||
+      (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+    return false;
+  GUID guid{};
+  if (FAILED(CoCreateGuid(&guid)))
+    return false;
+  wchar_t token[40]{};
+  if (StringFromGUID2(guid, token, 40) == 0)
+    return false;
+  // Keep staging on the target filesystem: final publication can be a
+  // non-replacing rename, rather than blocking the UI on a cross-volume copy.
+  directory =
+      (path.parent_path() / (std::wstring(L".webview-download-") + token))
+          .wstring();
+  if (!CreateDirectoryW(directory.c_str(), nullptr))
+    return false;
+  SetFileAttributesW(directory.c_str(), FILE_ATTRIBUTE_HIDDEN);
+  temporary = (std::filesystem::path(directory) / L"payload").wstring();
+  return true;
+}
+
+void RemoveOwnedDownloadDirectory(const std::wstring &directory) {
+  if (directory.empty())
+    return;
+  // Only the two paths this plugin owns are removed; never touch the user's
+  // final destination, including on an engine failure.
+  DeleteFileW((std::filesystem::path(directory) / L"payload").c_str());
+  RemoveDirectoryW(directory.c_str());
 }
 
 inline void ConvertColor(COREWEBVIEW2_COLOR &webview_color, int32_t color) {
@@ -267,10 +336,65 @@ std::string CanonicalizeNetworkRequestUrl(const std::string &url) {
 
 } // namespace
 
+struct Webview::PendingDownload {
+  WebviewDownloadRequest request;
+  wil::com_ptr<ICoreWebView2DownloadStartingEventArgs> args;
+  wil::com_ptr<ICoreWebView2DownloadOperation> operation;
+  wil::com_ptr<ICoreWebView2Deferral> deferral;
+  UINT_PTR timeout = 0;
+  bool completed = false;
+};
+
+struct Webview::ActiveDownload {
+  std::string id;
+  wil::com_ptr<ICoreWebView2DownloadOperation> operation;
+  bool managed = false;
+  bool completed = false;
+  std::wstring temporary_directory;
+  std::wstring target;
+  EventRegistrationToken bytes_token{};
+  EventRegistrationToken state_token{};
+};
+
+namespace {
+std::mutex active_profiles_mutex;
+std::map<const Webview*, std::wstring> active_profiles;
+}
+wil::com_ptr<ICoreWebView2Profile> Webview::GetProfile() const {
+  wil::com_ptr<ICoreWebView2Profile> profile;
+  auto view = webview_ ? webview_.try_query<ICoreWebView2_13>() : nullptr;
+  if (view) view->get_Profile(profile.put());
+  return profile;
+}
+bool Webview::IsProfileActive(const std::wstring& path, const Webview* excluding) {
+  std::lock_guard<std::mutex> guard(active_profiles_mutex);
+  for (const auto& entry : active_profiles) {
+    if (entry.first != excluding && CompareStringOrdinal(entry.second.c_str(), -1, path.c_str(), -1, TRUE) == CSTR_EQUAL) return true;
+  }
+  return false;
+}
+
+namespace {
+wil::unique_handle LockProfileFiles(const std::wstring& path, bool deletion) {
+  const std::filesystem::path profile(path);
+  const auto root = profile.parent_path() / L"webview_all_profile_locks";
+  std::error_code error;
+  std::filesystem::create_directories(root, error);
+  if (error) return {};
+  auto name = profile.filename().wstring() + L".lock";
+  auto lock_path = root / name;
+  return wil::unique_handle(CreateFileW(lock_path.c_str(), deletion ? GENERIC_WRITE : GENERIC_READ,
+      deletion ? 0 : FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr));
+}
+}
+wil::unique_handle Webview::AcquireProfileDeletionLock(const std::wstring& path) {
+  return LockProfileFiles(path, true);
+}
+
 Webview::Webview(
     wil::com_ptr<ICoreWebView2CompositionController> composition_controller,
     std::shared_ptr<WebviewHost> host, HWND parent_window,
-    winrt::com_ptr<ABI::Windows::UI::Composition::ICompositor> compositor)
+    winrt::com_ptr<ABI::Windows::UI::Composition::ICompositor> compositor, bool profile_management)
     : parent_window_(parent_window),
       composition_controller_(std::move(composition_controller)),
       host_(std::move(host)) {
@@ -307,6 +431,19 @@ Webview::Webview(
     settings->put_AreDefaultContextMenusEnabled(FALSE);
   }
 
+  if (auto profile = GetProfile()) {
+    wil::unique_cotaskmem_string path;
+    if (SUCCEEDED(profile->get_ProfilePath(path.put())) && path) {
+      managed_profile_path_ = path.get();
+      wil::unique_cotaskmem_string name;
+      if (!profile_management && SUCCEEDED(profile->get_ProfileName(name.put())) && name && std::wstring(name.get()).rfind(L"webview_all_", 0) == 0) {
+        managed_profile_lock_ = LockProfileFiles(managed_profile_path_, false);
+        if (!managed_profile_lock_) return;
+      }
+      std::lock_guard<std::mutex> guard(active_profiles_mutex);
+      active_profiles[this] = managed_profile_path_;
+    }
+  }
   EnableSecurityUpdates();
   RegisterEventHandlers();
 
@@ -314,6 +451,15 @@ Webview::Webview(
 }
 
 Webview::~Webview() {
+  {
+    std::lock_guard<std::mutex> guard(active_profiles_mutex);
+    active_profiles.erase(this);
+  }
+  SetNewWindowDelegateEnabled(false);
+  CompleteCapture(pending_capture_, nullptr, "The WebView was disposed.");
+  ClearFind();
+  resource_bridge_.reset();
+  DisposeDownloads();
   InvalidatePendingNavigationRequests();
   if (owns_mouse_capture_ && ::GetCapture() == parent_window_) {
     ::ReleaseCapture();
@@ -322,6 +468,7 @@ Webview::~Webview() {
   lifetime_state_->owner = nullptr;
   navigation_requested_callback_ = nullptr;
   download_event_callback_ = nullptr;
+  download_requested_callback_ = nullptr;
 
   if (webview_controller_) {
     SetFocus(false, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
@@ -440,10 +587,15 @@ void Webview::RegisterEventHandlers() {
               return S_OK;
             }
             const std::string url = util::Utf8FromUtf16(wuri.get());
+            UINT64 navigation_id = 0;
+            if (SUCCEEDED(args->get_NavigationId(&navigation_id))) {
+              navigation_urls_[navigation_id] = url;
+            }
 
             if (ConsumeApprovedNavigation(url) ||
                 !navigation_request_callbacks_enabled_ ||
                 !navigation_requested_callback_) {
+              ClearDocumentOperations();
               return S_OK;
             }
 
@@ -452,8 +604,6 @@ void Webview::RegisterEventHandlers() {
             args->get_IsUserInitiated(&is_user_initiated);
             args->get_IsRedirected(&is_redirected);
 
-            UINT64 navigation_id = 0;
-            args->get_NavigationId(&navigation_id);
             const uint64_t request_id = ++latest_navigation_request_id_;
 
             // Never cancel and replay HTTP(S) navigations by URL. Doing so
@@ -468,6 +618,8 @@ void Webview::RegisterEventHandlers() {
                 QueuePendingNetworkNavigationPolicy(
                     url, is_user_initiated == TRUE, is_redirected == TRUE,
                     request_id, navigation_id);
+              } else {
+                ClearDocumentOperations();
               }
               return S_OK;
             }
@@ -518,11 +670,15 @@ void Webview::RegisterEventHandlers() {
           [this](ICoreWebView2 *sender,
                  ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
             UINT64 navigation_id = 0;
-            if (SUCCEEDED(args->get_NavigationId(&navigation_id))) {
-              DiscardPendingNetworkNavigationPolicy(navigation_id);
-              if (policy_cancelled_navigation_ids_.erase(navigation_id) > 0) {
-                return S_OK;
-              }
+            args->get_NavigationId(&navigation_id);
+            DiscardPendingNetworkNavigationPolicy(navigation_id);
+            const auto navigation = navigation_urls_.find(navigation_id);
+            const std::string url =
+                navigation == navigation_urls_.end() ? "" : navigation->second;
+            navigation_urls_.erase(navigation_id);
+            if (policy_cancelled_navigation_ids_.erase(navigation_id) > 0 ||
+                download_navigation_ids_.erase(navigation_id) > 0) {
+              return S_OK;
             }
 
             BOOL is_success;
@@ -530,6 +686,37 @@ void Webview::RegisterEventHandlers() {
             if (!is_success && on_load_error_callback_) {
               COREWEBVIEW2_WEB_ERROR_STATUS web_error_status;
               args->get_WebErrorStatus(&web_error_status);
+              if (web_error_status ==
+                      COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED &&
+                  !url.empty()) {
+                // WebView2 reports an aborted navigation immediately before
+                // DownloadStarting. Keep its identity briefly so that event
+                // can consume only the matching download conversion. Genuine
+                // connection failures still reach the application.
+                const std::weak_ptr<LifetimeState> weak = lifetime_state_;
+                const UINT_PTR timer = ScheduleWebviewTimeout(
+                    [weak, navigation_id]() {
+                      const auto state = weak.lock();
+                      if (!state || !state->owner)
+                        return;
+                      auto *owner = state->owner;
+                      if (owner->deferred_download_navigation_errors_.erase(
+                              navigation_id) == 0)
+                        return;
+                      if (owner->on_load_error_callback_)
+                        owner->on_load_error_callback_(
+                            COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED);
+                    },
+                    100);
+                if (timer != 0) {
+                  deferred_download_navigation_errors_[navigation_id] = {url,
+                                                                         timer};
+                  if (loading_state_changed_callback_)
+                    loading_state_changed_callback_(
+                        WebviewLoadingState::NavigationCompleted);
+                  return S_OK;
+                }
+              }
               on_load_error_callback_(web_error_status);
             }
 
@@ -543,108 +730,7 @@ void Webview::RegisterEventHandlers() {
           .Get(),
       &event_registrations_.navigation_completed_token_);
 
-  if (SUCCEEDED(webview_->AddWebResourceRequestedFilter(
-          L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT))) {
-    const HRESULT resource_request_handler_result =
-        webview_->add_WebResourceRequested(
-            Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-                [this](ICoreWebView2 *sender,
-                       ICoreWebView2WebResourceRequestedEventArgs *args)
-                    -> HRESULT {
-                  if (args == nullptr) {
-                    return S_OK;
-                  }
-
-                  wil::com_ptr<ICoreWebView2WebResourceRequest> request;
-                  if (FAILED(args->get_Request(request.put())) || !request) {
-                    return S_OK;
-                  }
-
-                  wil::unique_cotaskmem_string wuri;
-                  if (FAILED(request->get_Uri(&wuri)) || wuri == nullptr) {
-                    return S_OK;
-                  }
-                  const std::string url = util::Utf8FromUtf16(wuri.get());
-                  if (web_resource_capture_enabled_ &&
-                      raw_web_resource_request_callback_) {
-                    const auto raw_request =
-                        ReadRawWebResourceRequest(request.get());
-                    if (raw_request.has_value()) {
-                      raw_web_resource_request_callback_(raw_request.value());
-                    }
-                  }
-                  auto pending = TakePendingNetworkNavigationPolicy(url);
-                  if (!pending.has_value() ||
-                      !navigation_requested_callback_) {
-                    return S_OK;
-                  }
-
-                  wil::com_ptr<ICoreWebView2Deferral> deferral;
-                  if (FAILED(args->GetDeferral(deferral.put())) || !deferral) {
-                    util::LogWarning(
-                        "Deferring a WebView2 navigation policy request "
-                        "failed; allowing the original request to continue.");
-                    return S_OK;
-                  }
-
-                  wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs>
-                      request_args;
-                  args->AddRef();
-                  request_args.attach(args);
-
-                  // A 204 navigation response leaves the current document in
-                  // place, matching NavigationDecision.prevent without
-                  // reconstructing or mutating the original request.
-                  wil::com_ptr<ICoreWebView2WebResourceResponse>
-                      blocked_response = host_->CreateWebResourceResponse(
-                          204, "No Content", "Cache-Control: no-store\r\n");
-                  const std::weak_ptr<LifetimeState> weak_state =
-                      lifetime_state_;
-                  const uint64_t policy_request_id = pending->request_id;
-                  const UINT64 navigation_id = pending->navigation_id;
-
-                  navigation_requested_callback_(
-                      pending->url, pending->is_user_initiated,
-                      pending->is_redirected,
-                      [weak_state, policy_request_id, navigation_id,
-                       deferral = std::move(deferral),
-                       request_args = std::move(request_args),
-                       blocked_response = std::move(blocked_response)](
-                          bool allow) mutable {
-                        const std::shared_ptr<LifetimeState> state =
-                            weak_state.lock();
-                        const bool is_current_request =
-                            state && state->owner &&
-                            state->owner->latest_navigation_request_id_ ==
-                                policy_request_id;
-                        const bool should_allow =
-                            allow && is_current_request;
-
-                        if (!should_allow) {
-                          if (state && state->owner && navigation_id != 0) {
-                            state->owner->policy_cancelled_navigation_ids_
-                                .insert(navigation_id);
-                          }
-
-                          if (blocked_response) {
-                            if (FAILED(request_args->put_Response(
-                                    blocked_response.get())) &&
-                                state && state->owner) {
-                              state->owner->Stop();
-                            }
-                          } else if (state && state->owner) {
-                            state->owner->Stop();
-                          }
-                        }
-                        deferral->Complete();
-                      });
-                  return S_OK;
-                })
-                .Get(),
-            &event_registrations_.web_resource_requested_token_);
-    web_resource_navigation_policy_available_ =
-        SUCCEEDED(resource_request_handler_result);
-  }
+  RegisterNavigationPolicyHandler();
 
   auto webview2 = webview_.try_query<ICoreWebView2_2>();
   if (webview2) {
@@ -839,7 +925,14 @@ void Webview::RegisterEventHandlers() {
             if (web_message_received_callback_ &&
                 args->get_WebMessageAsJson(&wmessage) == S_OK) {
               const std::string message = util::Utf8FromUtf16(wmessage.get());
-              web_message_received_callback_(message);
+              // The URI of the document that sent this web message; only the
+              // top-level document raises this event.
+              wil::unique_cotaskmem_string wsource;
+              const std::string source =
+                  args->get_Source(&wsource) == S_OK && wsource
+                      ? util::Utf8FromUtf16(wsource.get())
+                      : std::string();
+              web_message_received_callback_(message, source);
             }
 
             return S_OK;
@@ -1097,47 +1190,68 @@ void Webview::RegisterEventHandlers() {
           .Get(),
       &event_registrations_.script_dialog_opening_token_);
 
-  webview_->add_ProcessFailed(
-      Callback<ICoreWebView2ProcessFailedEventHandler>(
-          [this](ICoreWebView2 *sender,
-                 ICoreWebView2ProcessFailedEventArgs *args) -> HRESULT {
-            if (!process_failed_callback_ || args == nullptr) {
-              return S_OK;
-            }
-            COREWEBVIEW2_PROCESS_FAILED_KIND kind =
-                COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
-            if (SUCCEEDED(args->get_ProcessFailedKind(&kind))) {
-              process_failed_callback_(kind);
-            }
-            return S_OK;
-          })
-          .Get(),
-      &event_registrations_.process_failed_token_);
-
   webview_->add_NewWindowRequested(
       Callback<ICoreWebView2NewWindowRequestedEventHandler>(
           [this](ICoreWebView2 *sender,
                  ICoreWebView2NewWindowRequestedEventArgs *args) -> HRESULT {
-            switch (popup_window_policy_) {
-            case WebviewPopupWindowPolicy::Deny:
+            if (new_window_delegate_enabled_ && new_window_callback_ &&
+                popup_window_policy_ != WebviewPopupWindowPolicy::Deny) {
               args->put_Handled(TRUE);
-              break;
-            case WebviewPopupWindowPolicy::ShowInSameWindow: {
-              wil::unique_cotaskmem_string wuri;
-              if (SUCCEEDED(args->get_Uri(&wuri)) && wuri != nullptr) {
-                args->put_Handled(TRUE);
-                webview_->Navigate(wuri.get());
+              auto pending = std::make_shared<PendingWindow>();
+              if (FAILED(args->GetDeferral(pending->deferral.put())))
+                return S_OK;
+              pending->args = args;
+              const std::string id = std::to_string(++next_window_id_);
+              pending_windows_[id] = pending;
+              const std::weak_ptr<LifetimeState> weak = lifetime_state_;
+              pending->timeout = ScheduleWebviewTimeout(
+                  [weak, id]() {
+                    const auto state = weak.lock();
+                    if (state && state->owner)
+                      state->owner->CompleteNewWindow(id, nullptr);
+                  },
+                  25000);
+              if (!pending->timeout) {
+                CompleteNewWindow(id, nullptr);
+                return S_OK;
               }
-              break;
+              wil::unique_cotaskmem_string uri;
+              BOOL gesture = FALSE;
+              args->get_Uri(&uri);
+              args->get_IsUserInitiated(&gesture);
+              new_window_callback_(
+                  id, uri ? util::Utf8FromUtf16(uri.get()) : "", gesture);
+              return S_OK;
             }
-            case WebviewPopupWindowPolicy::Allow:
-              break;
+            switch (popup_window_policy_) {
+              case WebviewPopupWindowPolicy::Deny:
+                args->put_Handled(TRUE);
+                break;
+              case WebviewPopupWindowPolicy::ShowInSameWindow: {
+                wil::unique_cotaskmem_string wuri;
+                if (SUCCEEDED(args->get_Uri(&wuri)) && wuri != nullptr) {
+                  args->put_Handled(TRUE);
+                  webview_->Navigate(wuri.get());
+                }
+                break;
+              }
+              case WebviewPopupWindowPolicy::Allow:
+                break;
             }
 
             return S_OK;
           })
           .Get(),
       &event_registrations_.new_windows_requested_token_);
+
+  webview_->add_WindowCloseRequested(
+      Callback<ICoreWebView2WindowCloseRequestedEventHandler>(
+          [this](ICoreWebView2 *, IUnknown *) -> HRESULT {
+            if (window_close_callback_) window_close_callback_();
+            return S_OK;
+          })
+          .Get(),
+      &event_registrations_.window_close_requested_token_);
 
   webview_->add_ContainsFullScreenElementChanged(
       Callback<ICoreWebView2ContainsFullScreenElementChangedEventHandler>(
@@ -1152,246 +1266,289 @@ void Webview::RegisterEventHandlers() {
           .Get(),
       &event_registrations_.contains_fullscreen_element_changed_token_);
 
+  webview_->add_ProcessFailed(
+      Callback<ICoreWebView2ProcessFailedEventHandler>(
+          [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+            COREWEBVIEW2_PROCESS_FAILED_KIND kind;
+            if (FAILED(args->get_ProcessFailedKind(&kind))) return S_OK;
+            if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED ||
+                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+              while (!pending_windows_.empty())
+                CompleteNewWindow(pending_windows_.begin()->first, nullptr);
+              CompleteCapture(pending_capture_, nullptr, "The renderer process exited.");
+              ClearFind();
+              InvalidatePendingNavigationRequests();
+            }
+            if (process_failed_callback_) process_failed_callback_(static_cast<int>(kind));
+            return S_OK;
+          }).Get(), &event_registrations_.process_failed_token_);
+
   auto webview24 = webview_.try_query<ICoreWebView2_4>();
   if (webview24) {
     download_handler_result_ = webview24->add_DownloadStarting(
         Callback<ICoreWebView2DownloadStartingEventHandler>(
             [this](ICoreWebView2 *sender,
                    ICoreWebView2DownloadStartingEventArgs *args) -> HRESULT {
-              if (!downloads_enabled_) {
-                const HRESULT result = args->put_Cancel(TRUE);
-                if (FAILED(result)) {
-                  util::LogWarning("Cancelling a WebView2 download failed.");
-                } else if (download_event_callback_) {
-                  wil::com_ptr<ICoreWebView2DownloadOperation> download;
-                  wil::unique_cotaskmem_string uri;
-                  wil::unique_cotaskmem_string path;
-                  if (SUCCEEDED(args->get_DownloadOperation(download.put())) &&
-                      download && SUCCEEDED(download->get_Uri(&uri)) &&
-                      SUCCEEDED(args->get_ResultFilePath(&path))) {
-                    download_event_callback_(
-                        {WebviewDownloadEventKind::DownloadCancelled,
-                         util::Utf8FromUtf16(uri.get()),
-                         util::Utf8FromUtf16(path.get()), 0, 0});
-                  }
-                }
-                return result;
-              }
-              wil::com_ptr<ICoreWebView2DownloadOperation> download;
-              if (FAILED(args->get_DownloadOperation(download.put())) ||
-                  !download) {
-                // Do not suppress WebView2's default download behavior if the
-                // observation hook itself cannot obtain the operation.
-                return S_OK;
-              }
-
-              INT64 totalBytesToReceive = 0;
-              download->get_TotalBytesToReceive(&totalBytesToReceive);
-
-              wil::unique_cotaskmem_string uri;
-              download->get_Uri(&uri);
-
-              wil::unique_cotaskmem_string mimeType;
-              download->get_MimeType(&mimeType);
-
-              wil::unique_cotaskmem_string contentDisposition;
-              download->get_ContentDisposition(&contentDisposition);
-
-              wil::unique_cotaskmem_string resultFilePath;
-              args->get_ResultFilePath(&resultFilePath);
-
-              UpdateDownloadProgress(download.get());
-
-              if (download_event_callback_) {
-                download_event_callback_(
-                    {WebviewDownloadEventKind::DownloadStarted,
-                     util::Utf8FromUtf16(uri.get()),
-                     util::Utf8FromUtf16(resultFilePath.get()), 0,
-                     totalBytesToReceive});
-              }
-
-              return S_OK;
+              return StartDownload(args);
             })
             .Get(),
         &event_registrations_.download_starting_token_);
   }
 }
 
+void Webview::ClearDocumentOperations() {
+  ClearFind();
+  while (!pending_windows_.empty())
+    CompleteNewWindow(pending_windows_.begin()->first, nullptr);
+}
+
+void Webview::RegisterNavigationPolicyHandler() {
+  if (SUCCEEDED(webview_->AddWebResourceRequestedFilter(
+          L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT))) {
+    const HRESULT resource_request_handler_result =
+        webview_->add_WebResourceRequested(
+            Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+                [this](ICoreWebView2 *sender,
+                       ICoreWebView2WebResourceRequestedEventArgs *args)
+                    -> HRESULT {
+                  if (args == nullptr) {
+                    return S_OK;
+                  }
+
+                  wil::com_ptr<ICoreWebView2WebResourceRequest> request;
+                  if (FAILED(args->get_Request(request.put())) || !request) {
+                    return S_OK;
+                  }
+
+                  wil::unique_cotaskmem_string wuri;
+                  if (FAILED(request->get_Uri(&wuri)) || wuri == nullptr) {
+                    return S_OK;
+                  }
+                  const std::string url = util::Utf8FromUtf16(wuri.get());
+                  if (web_resource_capture_enabled_ &&
+                      raw_web_resource_request_callback_) {
+                    const auto raw_request =
+                        ReadRawWebResourceRequest(request.get());
+                    if (raw_request.has_value()) {
+                      raw_web_resource_request_callback_(raw_request.value());
+                    }
+                  }
+                  auto pending = TakePendingNetworkNavigationPolicy(url);
+                  if (!pending.has_value() ||
+                      !navigation_requested_callback_) {
+                    return S_OK;
+                  }
+
+                  wil::com_ptr<ICoreWebView2Deferral> deferral;
+                  if (FAILED(args->GetDeferral(deferral.put())) || !deferral) {
+                    util::LogWarning(
+                        "Deferring a WebView2 navigation policy request "
+                        "failed; allowing the original request to continue.");
+                    return S_OK;
+                  }
+
+                  wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs>
+                      request_args;
+                  args->AddRef();
+                  request_args.attach(args);
+
+                  // A 204 navigation response leaves the current document in
+                  // place, matching NavigationDecision.prevent without
+                  // reconstructing or mutating the original request.
+                  wil::com_ptr<ICoreWebView2WebResourceResponse>
+                      blocked_response = host_->CreateWebResourceResponse(
+                          204, "No Content", "Cache-Control: no-store\r\n");
+                  const std::weak_ptr<LifetimeState> weak_state =
+                      lifetime_state_;
+                  const uint64_t policy_request_id = pending->request_id;
+                  const UINT64 navigation_id = pending->navigation_id;
+
+                  navigation_requested_callback_(
+                      pending->url, pending->is_user_initiated,
+                      pending->is_redirected,
+                      [weak_state, policy_request_id, navigation_id,
+                       deferral = std::move(deferral),
+                       request_args = std::move(request_args),
+                       blocked_response = std::move(blocked_response)](
+                          bool allow) mutable {
+                        const std::shared_ptr<LifetimeState> state =
+                            weak_state.lock();
+                        const bool is_current_request =
+                            state && state->owner &&
+                            state->owner->latest_navigation_request_id_ ==
+                                policy_request_id;
+                        const bool should_allow =
+                            allow && is_current_request;
+
+                        if (should_allow) {
+                          state->owner->ClearDocumentOperations();
+                        }
+                        if (!should_allow) {
+                          if (state && state->owner && navigation_id != 0) {
+                            state->owner->policy_cancelled_navigation_ids_
+                                .insert(navigation_id);
+                          }
+
+                          if (blocked_response) {
+                            if (FAILED(request_args->put_Response(
+                                    blocked_response.get())) &&
+                                state && state->owner) {
+                              state->owner->Stop();
+                            }
+                          } else if (state && state->owner) {
+                            state->owner->Stop();
+                          }
+                        }
+                        deferral->Complete();
+                      });
+                  return S_OK;
+                })
+                .Get(),
+            &event_registrations_.web_resource_requested_token_);
+    web_resource_navigation_policy_available_ =
+        SUCCEEDED(resource_request_handler_result);
+  }
+}
+
+void Webview::ReattachNavigationPolicyHandler() {
+  // WebView2 requires WebResourceRequested registration after put_NewWindow.
+  // Drop any registration the Runtime retained so requests are seen once.
+  if (web_resource_navigation_policy_available_) {
+    webview_->remove_WebResourceRequested(
+        event_registrations_.web_resource_requested_token_);
+    web_resource_navigation_policy_available_ = false;
+  }
+  webview_->RemoveWebResourceRequestedFilter(
+      L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT);
+  RegisterNavigationPolicyHandler();
+  if (web_resource_capture_enabled_) {
+    SetWebResourceCaptureEnabled(false);
+    SetWebResourceCaptureEnabled(true);
+  }
+}
+
 std::optional<RECT>
-Webview::CalculateOffscreenBounds(size_t width, size_t height,
-                                  float scale_factor) const {
-  if (parent_window_ == nullptr || !IsWindow(parent_window_) || width == 0 ||
-      height == 0 || !std::isfinite(scale_factor) || scale_factor <= 0.0f) {
+Webview::CalculateControllerBounds(double width, double height,
+                                   float scale_factor,
+                                   std::optional<SurfaceOrigin> origin) const {
+  POINT parent_origin{};
+  if (!parent_window_ || !IsWindow(parent_window_) ||
+      !ClientToScreen(parent_window_, &parent_origin)) {
     return std::nullopt;
   }
-
-  const long double scaled_width_value =
-      std::ceil(static_cast<long double>(width) * scale_factor);
-  const long double scaled_height_value =
-      std::ceil(static_cast<long double>(height) * scale_factor);
-  if (scaled_width_value <= 0 || scaled_height_value <= 0 ||
-      scaled_width_value > kMaximumSurfaceDimension ||
-      scaled_height_value > kMaximumSurfaceDimension) {
+  const auto bounds = CalculateSurfaceBounds(
+      width, height, scale_factor, origin, parent_origin.x, parent_origin.y,
+      GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+  if (!bounds)
     return std::nullopt;
-  }
-
-  const int64_t scaled_width = static_cast<int64_t>(scaled_width_value);
-  const int64_t scaled_height = static_cast<int64_t>(scaled_height_value);
-  POINT parent_origin = {};
-  if (!ClientToScreen(parent_window_, &parent_origin)) {
-    return std::nullopt;
-  }
-
-  const int64_t virtual_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-  const int64_t virtual_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-  const int64_t offscreen_right =
-      virtual_left - kOffscreenMargin - parent_origin.x;
-  const int64_t offscreen_bottom =
-      virtual_top - kOffscreenMargin - parent_origin.y;
-  const int64_t offscreen_left = offscreen_right - scaled_width;
-  const int64_t offscreen_top = offscreen_bottom - scaled_height;
-  if (!IsLong(offscreen_left) || !IsLong(offscreen_top) ||
-      !IsLong(offscreen_right) || !IsLong(offscreen_bottom)) {
-    return std::nullopt;
-  }
-
-  return RECT{
-      static_cast<LONG>(offscreen_left), static_cast<LONG>(offscreen_top),
-      static_cast<LONG>(offscreen_right), static_cast<LONG>(offscreen_bottom)};
+  return RECT{bounds->left, bounds->top, bounds->right, bounds->bottom};
 }
 
-std::optional<RECT> Webview::CalculateAnchoredBounds(
-    size_t width, size_t height, float scale_factor, double offset_x,
-    double offset_y) const {
-  if (width == 0 || height == 0 || !std::isfinite(scale_factor) ||
-      scale_factor <= 0.0f || !std::isfinite(offset_x) ||
-      !std::isfinite(offset_y)) {
-    return std::nullopt;
-  }
-
-  const long double scaled_width =
-      std::ceil(static_cast<long double>(width) * scale_factor);
-  const long double scaled_height =
-      std::ceil(static_cast<long double>(height) * scale_factor);
-  const long double left =
-      std::round(static_cast<long double>(offset_x) * scale_factor);
-  const long double top =
-      std::round(static_cast<long double>(offset_y) * scale_factor);
-  const long double right = left + scaled_width;
-  const long double bottom = top + scaled_height;
-
-  if (scaled_width <= 0 || scaled_height <= 0 ||
-      scaled_width > kMaximumSurfaceDimension ||
-      scaled_height > kMaximumSurfaceDimension ||
-      left < (std::numeric_limits<LONG>::min)() ||
-      left > (std::numeric_limits<LONG>::max)() ||
-      top < (std::numeric_limits<LONG>::min)() ||
-      top > (std::numeric_limits<LONG>::max)() ||
-      right < (std::numeric_limits<LONG>::min)() ||
-      right > (std::numeric_limits<LONG>::max)() ||
-      bottom < (std::numeric_limits<LONG>::min)() ||
-      bottom > (std::numeric_limits<LONG>::max)()) {
-    return std::nullopt;
-  }
-
-  return RECT{static_cast<LONG>(left), static_cast<LONG>(top),
-              static_cast<LONG>(right), static_cast<LONG>(bottom)};
-}
-
-bool Webview::UpdateControllerBounds(size_t width, size_t height,
+bool Webview::UpdateControllerBounds(double width, double height,
                                      float scale_factor) {
-  const auto bounds = surface_geometry_anchored_
-                          ? CalculateAnchoredBounds(
-                                width, height, scale_factor, surface_offset_x_,
-                                surface_offset_y_)
-                          : CalculateOffscreenBounds(width, height, scale_factor);
+  const auto bounds = CalculateControllerBounds(
+      width, height, scale_factor,
+      surface_visible_ ? surface_origin_ : std::nullopt);
   if (!bounds || !webview_controller_ ||
-      FAILED(webview_controller_->put_RasterizationScale(scale_factor)) ||
+      FAILED(
+          webview_controller_->put_RasterizationScale(rasterization_scale_)) ||
       FAILED(webview_controller_->put_Bounds(*bounds))) {
     return false;
   }
-
   surface_width_ = width;
   surface_height_ = height;
   scale_factor_ = scale_factor;
   return true;
 }
 
-HRESULT Webview::SetSurfaceSize(size_t width, size_t height,
-                                float scale_factor) {
-  if (!IsValid() || !surface_) {
+HRESULT Webview::SetSurfaceSize(double width, double height, float scale_factor,
+                                std::optional<SurfaceOrigin> origin) {
+  if (!IsValid() || !surface_)
     return E_UNEXPECTED;
-  }
-
-  const auto bounds = surface_geometry_anchored_
-                          ? CalculateAnchoredBounds(
-                                width, height, scale_factor, surface_offset_x_,
-                                surface_offset_y_)
-                          : CalculateOffscreenBounds(width, height, scale_factor);
-  if (!bounds) {
+  // Validate the eventual visible placement even while the view is parked.
+  const auto visible_bounds =
+      CalculateControllerBounds(width, height, scale_factor, origin);
+  if (!visible_bounds)
     return E_INVALIDARG;
-  }
-
-  const float scaled_width =
-      static_cast<float>(std::ceil(static_cast<long double>(width) *
-                                   scale_factor));
-  const float scaled_height =
-      static_cast<float>(std::ceil(static_cast<long double>(height) *
-                                   scale_factor));
-  HRESULT result = webview_controller_->put_RasterizationScale(scale_factor);
-  if (FAILED(result)) {
+  const auto bounds =
+      surface_visible_ ? visible_bounds
+                       : CalculateControllerBounds(width, height, scale_factor,
+                                                   std::nullopt);
+  if (!bounds)
+    return E_INVALIDARG;
+  const bool resized = width != surface_width_ || height != surface_height_ ||
+                       scale_factor != scale_factor_;
+  const UINT dpi = GetDpiForWindow(parent_window_);
+  if (!dpi)
+    return E_UNEXPECTED;
+  const double dpi_scale = dpi / 96.0;
+  double current_zoom;
+  HRESULT result = webview_controller_->get_ZoomFactor(&current_zoom);
+  if (FAILED(result))
     return result;
-  }
-  result = webview_controller_->put_Bounds(*bounds);
-  if (FAILED(result)) {
+  const auto zoom =
+      CalculateSurfaceZoom(current_zoom, scale_factor_, rasterization_scale_,
+                           scale_factor, dpi_scale);
+  if (!zoom)
+    return E_INVALIDARG;
+  // Native IME uses the HWND's DPI. An additional Flutter visual scale belongs
+  // in page zoom; changing rasterization DPI instead offsets IME candidates.
+  // Updating zoom and bounds together also preserves the page's CSS viewport.
+  result = webview_controller_->put_RasterizationScale(dpi_scale);
+  if (FAILED(result))
     return result;
+  if (*zoom == current_zoom) {
+    result = webview_controller_->put_Bounds(*bounds);
+  } else {
+    result = webview_controller_->SetBoundsAndZoomFactor(*bounds, *zoom);
   }
-  result = surface_->put_Size({scaled_width, scaled_height});
-  if (FAILED(result)) {
+  if (FAILED(result))
     return result;
+  // Keep the scale state consistent even if resizing the capture surface fails.
+  scale_factor_ = scale_factor;
+  rasterization_scale_ = dpi_scale;
+  if (resized) {
+    result =
+        surface_->put_Size({static_cast<float>(bounds->right - bounds->left),
+                            static_cast<float>(bounds->bottom - bounds->top)});
+    if (FAILED(result))
+      return result;
   }
-
   surface_width_ = width;
   surface_height_ = height;
-  scale_factor_ = scale_factor;
-  return S_OK;
-}
-
-HRESULT Webview::SetSurfaceOffset(double offset_x, double offset_y) {
-  if (!IsValid() || !webview_controller_ || !std::isfinite(offset_x) ||
-      !std::isfinite(offset_y)) {
-    return E_INVALIDARG;
-  }
-
-  const auto bounds = CalculateAnchoredBounds(
-      surface_width_, surface_height_, scale_factor_, offset_x, offset_y);
-  if (!bounds) {
-    return E_INVALIDARG;
-  }
-
-  const HRESULT result = webview_controller_->put_Bounds(*bounds);
-  if (FAILED(result)) {
-    return result;
-  }
-
-  surface_offset_x_ = offset_x;
-  surface_offset_y_ = offset_y;
-  surface_geometry_anchored_ = true;
-  return S_OK;
+  surface_origin_ = origin;
+  return webview_controller_->NotifyParentWindowPositionChanged();
 }
 
 HRESULT Webview::SetVisible(bool visible) {
-  if (!IsValid() || !webview_controller_) {
+  if (!IsValid() || !webview_controller_)
     return E_UNEXPECTED;
-  }
   if (!visible) {
     if (owns_mouse_capture_ && ::GetCapture() == parent_window_) {
       ::ReleaseCapture();
     }
     owns_mouse_capture_ = false;
     SetFocus(false, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    const HRESULT result = webview_controller_->put_IsVisible(FALSE);
+    if (FAILED(result))
+      return result;
+    surface_visible_ = false;
+    return UpdateControllerBounds(surface_width_, surface_height_,
+                                  scale_factor_)
+               ? S_OK
+               : E_FAIL;
   }
-  return webview_controller_->put_IsVisible(visible ? TRUE : FALSE);
+  surface_visible_ = true;
+  if (!UpdateControllerBounds(surface_width_, surface_height_, scale_factor_)) {
+    surface_visible_ = false;
+    return E_FAIL;
+  }
+  const HRESULT result = webview_controller_->put_IsVisible(TRUE);
+  if (FAILED(result)) {
+    surface_visible_ = false;
+    UpdateControllerBounds(surface_width_, surface_height_, scale_factor_);
+  }
+  return result;
 }
 
 HRESULT Webview::SetFocus(bool focused, COREWEBVIEW2_MOVE_FOCUS_REASON reason) {
@@ -1422,8 +1579,8 @@ void Webview::NotifyParentWindowPositionChanged() {
   if (!IsValid() || !webview_controller_) {
     return;
   }
-  if (FAILED(webview_controller_->NotifyParentWindowPositionChanged()) ||
-      !UpdateControllerBounds(surface_width_, surface_height_, scale_factor_)) {
+  if (!UpdateControllerBounds(surface_width_, surface_height_, scale_factor_) ||
+      FAILED(webview_controller_->NotifyParentWindowPositionChanged())) {
     util::LogWarning("Updating WebView parent window position failed.");
   }
 }
@@ -1695,6 +1852,16 @@ void Webview::ClearAllWebsiteData(WebsiteDataClearedCallback callback) {
       });
 }
 
+void Webview::ClearWebsiteData(uint64_t kinds,
+                               WebsiteDataClearedCallback callback) {
+  WebviewHost::ClearWebsiteData(
+      webview_.get(), kinds,
+      [callback =
+           std::move(callback)](WebviewHostWebsiteDataClearingResult result) {
+        callback(result.supported, result.succeeded);
+      });
+}
+
 bool Webview::SetCacheDisabled(bool disabled) {
   if (!IsValid()) {
     return false;
@@ -1708,6 +1875,10 @@ bool Webview::SetCacheDisabled(bool disabled) {
 
 void Webview::SetPopupWindowPolicy(WebviewPopupWindowPolicy policy) {
   popup_window_policy_ = policy;
+  if (policy == WebviewPopupWindowPolicy::Deny) {
+    while (!pending_windows_.empty())
+      CompleteNewWindow(pending_windows_.begin()->first, nullptr);
+  }
 }
 
 void Webview::SetNavigationRequestCallbacksEnabled(bool enabled) {
@@ -1965,6 +2136,8 @@ HRESULT Webview::SetDownloadsEnabled(bool enabled) {
     return download_handler_result_;
   }
   downloads_enabled_ = enabled;
+  if (!enabled)
+    CancelPendingDownloads();
   return S_OK;
 }
 
@@ -1989,7 +2162,9 @@ bool Webview::SetZoomFactor(double factor) {
   if (!IsValid()) {
     return false;
   }
-  return webview_controller_->put_ZoomFactor(factor) == S_OK;
+  const auto zoom = CalculateSurfaceZoom(factor, 1, 1, scale_factor_,
+                                         rasterization_scale_);
+  return zoom && webview_controller_->put_ZoomFactor(*zoom) == S_OK;
 }
 
 void Webview::SetCursorPos(double x, double y) {
@@ -2207,6 +2382,7 @@ void Webview::SetScrollDelta(double delta_x, double delta_y) {
 }
 
 void Webview::LoadUrl(const std::string &url) {
+  window_target_available_ = false;
   if (IsValid()) {
     InvalidatePendingNavigationRequests();
     MarkNavigationApproved(url);
@@ -2219,6 +2395,7 @@ void Webview::LoadUrl(const std::string &url) {
 bool Webview::LoadRequest(const std::string &url, const std::string &method,
                           const std::string &headers,
                           const std::vector<uint8_t> *body) {
+  window_target_available_ = false;
   if (!IsValid()) {
     return false;
   }
@@ -2243,24 +2420,391 @@ bool Webview::LoadRequest(const std::string &url, const std::string &method,
   return true;
 }
 
-void Webview::LoadStringContent(const std::string &content) {
-  if (IsValid()) {
-    InvalidatePendingNavigationRequests();
-    constexpr auto kStringContentNavigationUrl = "about:blank";
-    MarkNavigationApproved(kStringContentNavigationUrl);
-    if (FAILED(
-            webview_->NavigateToString(util::Utf16FromUtf8(content).c_str()))) {
-      ConsumeApprovedNavigation(kStringContentNavigationUrl);
-    }
+HRESULT Webview::LoadStringContent(const std::string &content) {
+  window_target_available_ = false;
+  if (!IsValid()) {
+    return E_UNEXPECTED;
   }
+
+  InvalidatePendingNavigationRequests();
+  constexpr auto kStringContentNavigationUrl = "about:blank";
+  MarkNavigationApproved(kStringContentNavigationUrl);
+  const HRESULT result =
+      webview_->NavigateToString(util::Utf16FromUtf8(content).c_str());
+  if (FAILED(result)) {
+    ConsumeApprovedNavigation(kStringContentNavigationUrl);
+  }
+  return result;
 }
 
 bool Webview::Stop() {
   if (!IsValid()) {
     return false;
   }
-  return SUCCEEDED(webview_->CallDevToolsProtocolMethod(L"Page.stopLoading",
-                                                        L"{}", nullptr));
+  InvalidatePendingNavigationRequests();
+  return SUCCEEDED(webview_->Stop());
+}
+
+void Webview::NavigateToHistoryEntry(int64_t entry_id,
+                                     ScriptExecutedCallback callback) {
+  InvalidatePendingNavigationRequests();
+  const auto generation = latest_navigation_request_id_;
+  ++bypass_next_navigation_count_;
+  const std::weak_ptr<LifetimeState> weak = lifetime_state_;
+  CallBrowserProtocol(
+      "Page.navigateToHistoryEntry",
+      "{\"entryId\":" + std::to_string(entry_id) + "}",
+      [weak, generation, callback = std::move(callback)](
+          bool success, const std::string &data) {
+        const auto state = weak.lock();
+        if (!success && state && state->owner &&
+            state->owner->latest_navigation_request_id_ == generation &&
+            state->owner->bypass_next_navigation_count_ > 0) {
+          --state->owner->bypass_next_navigation_count_;
+        }
+        callback(success, data);
+      });
+}
+
+void Webview::CallBrowserProtocol(const std::string &method,
+                                  const std::string &params,
+                                  ScriptExecutedCallback callback) {
+  if (!IsValid()) {
+    callback(false, "");
+    return;
+  }
+  const std::weak_ptr<LifetimeState> weak = lifetime_state_;
+  auto complete = std::make_shared<ScriptExecutedCallback>(std::move(callback));
+  auto timeout = std::make_shared<UINT_PTR>(0);
+  auto reply = [weak, complete, timeout](bool success, const std::string &data) {
+    if (!*complete) return;
+    CancelWebviewTimeout(*timeout);
+    *timeout = 0;
+    auto callback = std::move(*complete);
+    const auto state = weak.lock();
+    callback(success && state && state->owner, data);
+  };
+  *timeout = ScheduleWebviewTimeout([reply]() { reply(false, ""); }, 30000);
+  if (!*timeout) {
+    reply(false, "");
+    return;
+  }
+  HRESULT hr = webview_->CallDevToolsProtocolMethod(
+      util::Utf16FromUtf8(method).c_str(), util::Utf16FromUtf8(params).c_str(),
+      Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+          [reply](HRESULT error, LPCWSTR data) {
+            reply(SUCCEEDED(error), data ? util::Utf8FromUtf16(data) : "");
+            return S_OK;
+          })
+          .Get());
+  if (FAILED(hr)) reply(false, "");
+}
+
+bool Webview::SupportsNewWindows() {
+  if (!IsValid()) return false;
+  auto view = webview_.try_query<ICoreWebView2_13>();
+  wil::com_ptr<ICoreWebView2Profile> profile;
+  BOOL private_mode = TRUE;
+  return view && SUCCEEDED(view->get_Profile(profile.put())) && profile &&
+         SUCCEEDED(profile->get_IsInPrivateModeEnabled(&private_mode));
+}
+
+void Webview::SetNewWindowDelegateEnabled(bool enabled) {
+  new_window_delegate_enabled_ = enabled && SupportsNewWindows();
+  if (!new_window_delegate_enabled_) {
+    while (!pending_windows_.empty())
+      CompleteNewWindow(pending_windows_.begin()->first, nullptr);
+  }
+}
+
+bool Webview::CompleteNewWindow(const std::string &id, Webview *child) {
+  const auto item = pending_windows_.find(id);
+  if (item == pending_windows_.end()) return false;
+  auto pending = item->second;
+  pending_windows_.erase(item);
+  CancelWebviewTimeout(pending->timeout);
+  bool attached = false;
+  // Only fresh targets from the same profile and privacy mode can be attached.
+  if (new_window_delegate_enabled_ &&
+      popup_window_policy_ != WebviewPopupWindowPolicy::Deny && child &&
+      child != this && child->IsValid() && child->host_ == host_ &&
+      child->window_target_available_ && SupportsNewWindows() &&
+      child->SupportsNewWindows()) {
+    wil::com_ptr<ICoreWebView2Profile> parent_profile, child_profile;
+    auto parent_view = webview_.try_query<ICoreWebView2_13>();
+    auto child_view = child->webview_.try_query<ICoreWebView2_13>();
+    wil::unique_cotaskmem_string parent_name, child_name;
+    BOOL parent_private = FALSE, child_private = FALSE;
+    if (SUCCEEDED(parent_view->get_Profile(parent_profile.put())) &&
+        parent_profile &&
+        SUCCEEDED(child_view->get_Profile(child_profile.put())) &&
+        child_profile &&
+        SUCCEEDED(parent_profile->get_ProfileName(&parent_name)) &&
+        parent_name && SUCCEEDED(child_profile->get_ProfileName(&child_name)) &&
+        child_name && wcscmp(parent_name.get(), child_name.get()) == 0 &&
+        SUCCEEDED(parent_profile->get_IsInPrivateModeEnabled(&parent_private)) &&
+        SUCCEEDED(child_profile->get_IsInPrivateModeEnabled(&child_private)) &&
+        parent_private == child_private) {
+      attached = SUCCEEDED(pending->args->put_NewWindow(child->webview_.get()));
+      if (attached) {
+        child->window_target_available_ = false;
+        // Scripts and settings belong before NewWindow; resource events and
+        // filters belong after it and before releasing the navigation deferral.
+        if (child->resource_bridge_ &&
+            FAILED(child->resource_bridge_->Reattach())) {
+          pending->args->put_NewWindow(nullptr);
+          attached = false;
+        }
+        if (attached) child->ReattachNavigationPolicyHandler();
+      }
+    }
+  }
+  pending->args->put_Handled(TRUE);
+  pending->deferral->Complete();
+  return attached;
+}
+
+bool Webview::SupportsPdf() {
+  return IsValid() && !!webview_.try_query<ICoreWebView2_16>();
+}
+
+void Webview::CompleteCapture(std::shared_ptr<PendingCapture> request,
+                              IStream *stream, const std::string &error) {
+  if (!request || pending_capture_ != request) return;
+  pending_capture_.reset();
+  CancelWebviewTimeout(request->timeout);
+  std::vector<uint8_t> bytes;
+  std::string failure = error;
+  constexpr size_t max_bytes = 64 * 1024 * 1024;
+  if (failure.empty() && stream) {
+    STATSTG info{};
+    LARGE_INTEGER start{};
+    if (FAILED(stream->Stat(&info, STATFLAG_NONAME)) ||
+        info.cbSize.QuadPart == 0 || info.cbSize.QuadPart > max_bytes ||
+        FAILED(stream->Seek(start, STREAM_SEEK_SET, nullptr))) {
+      failure =
+          "The capture is empty, unreadable or exceeds the export size limit.";
+    } else {
+      bytes.resize(static_cast<size_t>(info.cbSize.QuadPart));
+      ULONG read = 0;
+      if (FAILED(stream->Read(bytes.data(), static_cast<ULONG>(bytes.size()),
+                              &read)) ||
+          read != bytes.size()) {
+        bytes.clear();
+        failure = "Reading the native capture failed.";
+      }
+    }
+  } else if (failure.empty())
+    failure = "The native capture produced no data.";
+  auto completion = std::move(request->completion);
+  completion(std::move(bytes), failure);
+}
+
+void Webview::CapturePage(bool pdf, CaptureCallback callback,
+                          std::optional<PdfOptions> options) {
+  if (!IsValid() || pending_capture_) {
+    callback({}, "The WebView is closed or another capture is in progress.");
+    return;
+  }
+  const double pixel_width = std::ceil(surface_width_ * scale_factor_);
+  const double pixel_height = std::ceil(surface_height_ * scale_factor_);
+  if (!pdf && (pixel_width <= 0 || pixel_height <= 0 ||
+               pixel_width > 16 * 1024 * 1024 / pixel_height)) {
+    callback({}, "The viewport is empty or exceeds the capture size limit.");
+    return;
+  }
+  auto request = std::make_shared<PendingCapture>();
+  request->completion = std::move(callback);
+  pending_capture_ = request;
+  const std::weak_ptr<LifetimeState> weak = lifetime_state_;
+  request->timeout = ScheduleWebviewTimeout(
+      [weak, request]() {
+        const auto state = weak.lock();
+        if (state && state->owner)
+          state->owner->CompleteCapture(request, nullptr,
+                                        "The native capture timed out.");
+      },
+      30000);
+  if (!request->timeout) {
+    CompleteCapture(request, nullptr,
+                    "Creating the native capture timeout failed.");
+    return;
+  }
+  auto complete = [weak, request](HRESULT hr, IStream *stream) {
+    const auto state = weak.lock();
+    if (state && state->owner)
+      state->owner->CompleteCapture(
+          request, stream,
+          SUCCEEDED(hr) ? ""
+                        : "The native page capture failed or is unavailable.");
+  };
+  HRESULT hr;
+  if (pdf) {
+    auto view = webview_.try_query<ICoreWebView2_16>();
+    if (!view) {
+      complete(E_NOINTERFACE, nullptr);
+      return;
+    }
+    wil::com_ptr<ICoreWebView2PrintSettings> settings;
+    if (options) {
+      settings = host_->CreatePrintSettings();
+      if (!settings) { complete(E_NOINTERFACE, nullptr); return; }
+      // Public settings use inches; the common interface uses points.
+      HRESULT configured = settings->put_PageWidth(options->width / 72.0);
+      if (SUCCEEDED(configured)) configured = settings->put_PageHeight(options->height / 72.0);
+      if (SUCCEEDED(configured)) configured = settings->put_MarginTop(options->top / 72.0);
+      if (SUCCEEDED(configured)) configured = settings->put_MarginBottom(options->bottom / 72.0);
+      if (SUCCEEDED(configured)) configured = settings->put_MarginLeft(options->left / 72.0);
+      if (SUCCEEDED(configured)) configured = settings->put_MarginRight(options->right / 72.0);
+      if (SUCCEEDED(configured)) configured = settings->put_Orientation(options->landscape ? COREWEBVIEW2_PRINT_ORIENTATION_LANDSCAPE : COREWEBVIEW2_PRINT_ORIENTATION_PORTRAIT);
+      if (FAILED(configured)) { complete(configured, nullptr); return; }
+    }
+    hr = view->PrintToPdfStream(
+        settings.get(), Callback<ICoreWebView2PrintToPdfStreamCompletedHandler>(
+                     [complete](HRESULT error, IStream *stream) {
+                       complete(error, stream);
+                       return S_OK;
+                     })
+                     .Get());
+  } else {
+    hr = CreateStreamOnHGlobal(nullptr, TRUE, request->stream.put());
+    if (SUCCEEDED(hr))
+      hr = webview_->CapturePreview(
+          COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, request->stream.get(),
+          Callback<ICoreWebView2CapturePreviewCompletedHandler>(
+              [complete, request](HRESULT error) {
+                complete(error, request->stream.get());
+                return S_OK;
+              })
+              .Get());
+  }
+  if (FAILED(hr)) complete(hr, nullptr);
+}
+
+bool Webview::SupportsFind() {
+  if (!IsValid()) return false;
+  auto view = webview_.try_query<ICoreWebView2_28>();
+  if (!view || !host_->CreateFindOptions()) return false;
+  if (!find_) view->get_Find(find_.put());
+  return find_ != nullptr;
+}
+
+bool Webview::ShowPrintUI() {
+  if (!IsValid() || pending_capture_) return false;
+  auto view = webview_.try_query<ICoreWebView2_16>();
+  return view && SUCCEEDED(view->ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_SYSTEM));
+}
+bool Webview::SetNativeContextMenus(bool enabled) {
+  if (!IsValid()) return false;
+  wil::com_ptr<ICoreWebView2Settings> settings;
+  return SUCCEEDED(webview_->get_Settings(settings.put())) && settings && SUCCEEDED(settings->put_AreDefaultContextMenusEnabled(enabled ? TRUE : FALSE));
+}
+bool Webview::SupportsAudioMuting() { return IsValid() && !!webview_.try_query<ICoreWebView2_8>(); }
+bool Webview::SetAudioMuted(bool muted) {
+  if (!IsValid()) return false;
+  auto view = webview_.try_query<ICoreWebView2_8>();
+  return view && SUCCEEDED(view->put_IsMuted(muted ? TRUE : FALSE));
+}
+
+void Webview::CompleteFind(std::shared_ptr<PendingFind> pending,
+                           bool available) {
+  if (!pending || pending_find_ != pending) return;
+  pending_find_.reset();
+  if (pending->subscribed && find_)
+    find_->remove_ActiveMatchIndexChanged(pending->token);
+  CancelWebviewTimeout(pending->timeout);
+  INT32 count = 0, active = -1;
+  if (available && find_) {
+    available = SUCCEEDED(find_->get_MatchCount(&count)) &&
+                SUCCEEDED(find_->get_ActiveMatchIndex(&active));
+  }
+  auto completion = std::move(pending->completion);
+  if (completion) completion(available, count, active > 0 ? active - 1 : -1);
+}
+
+void Webview::AdvanceFind(std::shared_ptr<PendingFind> pending, bool forward) {
+  INT32 count = 0;
+  if (!find_ || FAILED(find_->get_MatchCount(&count))) {
+    CompleteFind(pending, false);
+    return;
+  }
+  if (count <= 1) {
+    CompleteFind(pending, true);
+    return;
+  }
+  const std::weak_ptr<LifetimeState> weak = lifetime_state_;
+  HRESULT hr = find_->add_ActiveMatchIndexChanged(
+      Callback<ICoreWebView2FindActiveMatchIndexChangedEventHandler>(
+          [weak, pending](ICoreWebView2Find *, IUnknown *) {
+            const auto state = weak.lock();
+            if (state && state->owner)
+              state->owner->CompleteFind(pending, true);
+            return S_OK;
+          })
+          .Get(),
+      &pending->token);
+  pending->subscribed = SUCCEEDED(hr);
+  if (SUCCEEDED(hr)) hr = forward ? find_->FindNext() : find_->FindPrevious();
+  if (FAILED(hr)) CompleteFind(pending, false);
+}
+
+void Webview::FindText(const std::string &text, bool forward,
+                       bool case_sensitive, FindCallback callback) {
+  if (!SupportsFind()) {
+    callback(false, 0, -1);
+    return;
+  }
+  if (pending_find_) CompleteFind(pending_find_, false);
+  auto pending = std::make_shared<PendingFind>();
+  pending->completion = std::move(callback);
+  pending_find_ = pending;
+  const std::weak_ptr<LifetimeState> weak = lifetime_state_;
+  pending->timeout = ScheduleWebviewTimeout(
+      [weak, pending]() {
+        const auto state = weak.lock();
+        if (state && state->owner) state->owner->CompleteFind(pending, false);
+      },
+      10000);
+  INT32 previous_count = 0;
+  if (find_text_ == text && find_case_sensitive_ == case_sensitive &&
+      SUCCEEDED(find_->get_MatchCount(&previous_count)) && previous_count > 0) {
+    AdvanceFind(pending, forward);
+    return;
+  }
+  find_->Stop();
+  find_text_ = text;
+  find_case_sensitive_ = case_sensitive;
+  auto options = host_->CreateFindOptions();
+  if (!options) {
+    CompleteFind(pending, false);
+    return;
+  }
+  options->put_FindTerm(util::Utf16FromUtf8(text).c_str());
+  options->put_IsCaseSensitive(case_sensitive);
+  options->put_ShouldHighlightAllMatches(TRUE);
+  options->put_SuppressDefaultFindDialog(TRUE);
+  const HRESULT hr = find_->Start(
+      options.get(),
+      Callback<ICoreWebView2FindStartCompletedHandler>([weak, pending, forward](
+                                                           HRESULT error) {
+        const auto state = weak.lock();
+        if (!state || !state->owner || state->owner->pending_find_ != pending)
+          return S_OK;
+        if (FAILED(error))
+          state->owner->CompleteFind(pending, false);
+        else if (!forward)
+          state->owner->AdvanceFind(pending, false);
+        else
+          state->owner->CompleteFind(pending, true);
+        return S_OK;
+      }).Get());
+  if (FAILED(hr)) CompleteFind(pending, false);
+}
+
+void Webview::ClearFind() {
+  if (pending_find_) CompleteFind(pending_find_, false);
+  if (find_) find_->Stop();
+  find_text_.clear();
 }
 
 bool Webview::Reload() {
@@ -2402,17 +2946,16 @@ bool Webview::Resume() {
   return webview->Resume() == S_OK;
 }
 
-bool Webview::SetVirtualHostNameMapping(
+HRESULT Webview::SetVirtualHostNameMapping(
     const std::string &hostName, const std::string &path,
     WebviewHostResourceAccessKind accessKind) {
   if (!IsValid()) {
-    return false;
+    return E_UNEXPECTED;
   }
 
-  wil::com_ptr<ICoreWebView2_3> webview;
-  webview = webview_.query<ICoreWebView2_3>();
+  auto webview = webview_.try_query<ICoreWebView2_3>();
   if (!webview) {
-    return false;
+    return E_NOINTERFACE;
   }
 
   COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND accessKindIntValue =
@@ -2434,93 +2977,372 @@ bool Webview::SetVirtualHostNameMapping(
       accessKindIntValue));
 }
 
-bool Webview::ClearVirtualHostNameMapping(const std::string &hostName) {
+HRESULT Webview::ClearVirtualHostNameMapping(const std::string &hostName) {
   if (!IsValid()) {
-    return false;
+    return E_UNEXPECTED;
   }
 
-  wil::com_ptr<ICoreWebView2_3> webview;
-  webview = webview_.query<ICoreWebView2_3>();
+  auto webview = webview_.try_query<ICoreWebView2_3>();
   if (!webview) {
-    return false;
+    return E_NOINTERFACE;
   }
 
   return SUCCEEDED(webview->ClearVirtualHostNameToFolderMapping(
       util::Utf16FromUtf8(hostName).c_str()));
 }
 
-void Webview::UpdateDownloadProgress(ICoreWebView2DownloadOperation *download) {
-  if (!download) {
+HRESULT Webview::SetDownloadDelegateEnabled(bool enabled) {
+  if (enabled && FAILED(download_handler_result_))
+    return download_handler_result_;
+  // Every successful setter call replaces the handler, even true -> true.
+  // Existing tasks retain their owner; only unresolved decisions are cancelled.
+  CancelPendingDownloads();
+  download_delegate_enabled_ = enabled;
+  return S_OK;
+}
+
+HRESULT Webview::ConfigureResources(
+    flutter::BinaryMessenger* messenger,
+    const std::function<bool()>& messenger_available,
+    const std::string& channel, const std::string& host, bool enabled,
+    UINT request_timeout_millis) {
+  if (!resource_bridge_)
+    resource_bridge_ = std::make_unique<ResourceBridgeWindows>(webview_.get());
+  return resource_bridge_->Configure(messenger, messenger_available, channel,
+                                     host, enabled, request_timeout_millis);
+}
+HRESULT Webview::ConfigureNetworkBridge(
+    flutter::BinaryMessenger* messenger,
+    const std::function<bool()>& messenger_available,
+    const flutter::EncodableMap& configuration) {
+  if (!IsValid()) return E_ABORT;
+  if (!resource_bridge_) resource_bridge_ = std::make_unique<ResourceBridgeWindows>(webview_.get());
+  return resource_bridge_->ConfigureNetwork(messenger, messenger_available,
+                                            configuration);
+}
+HRESULT Webview::ConfigureContentRules(const flutter::EncodableList& rules) {
+  if (!IsValid()) return E_ABORT;
+  if (!resource_bridge_) resource_bridge_ = std::make_unique<ResourceBridgeWindows>(webview_.get());
+  return resource_bridge_->ConfigureRules(rules);
+}
+
+HRESULT Webview::StartDownload(ICoreWebView2DownloadStartingEventArgs *args) {
+  const std::string id = std::to_string(++next_download_id_);
+  wil::com_ptr<ICoreWebView2DownloadOperation> operation;
+  if (FAILED(args->get_DownloadOperation(operation.put())) || !operation) {
+    // Without a policy to enforce, a failed observation must not suppress
+    // WebView2's default download behavior.
+    if (downloads_enabled_ && !download_delegate_enabled_)
+      return S_OK;
+    args->put_Cancel(TRUE);
+    return E_FAIL;
+  }
+  wil::unique_cotaskmem_string uri, path, mime, disposition;
+  operation->get_Uri(&uri);
+  args->get_ResultFilePath(&path);
+  operation->get_MimeType(&mime);
+  operation->get_ContentDisposition(&disposition);
+  INT64 total = -1;
+  operation->get_TotalBytesToReceive(&total);
+  const std::string url = uri ? util::Utf8FromUtf16(uri.get()) : "";
+  // Account for either native event ordering, using the most recent matching
+  // top-level navigation rather than suppressing every aborted load.
+  const auto deferred = std::find_if(
+      deferred_download_navigation_errors_.rbegin(),
+      deferred_download_navigation_errors_.rend(),
+      [&url](const auto &entry) { return entry.second.url == url; });
+  const auto navigating =
+      std::find_if(navigation_urls_.rbegin(), navigation_urls_.rend(),
+                   [&url](const auto &entry) { return entry.second == url; });
+  if (deferred != deferred_download_navigation_errors_.rend() &&
+      (navigating == navigation_urls_.rend() ||
+       deferred->first > navigating->first)) {
+    CancelWebviewTimeout(deferred->second.timer);
+    deferred_download_navigation_errors_.erase(deferred->first);
+  } else if (navigating != navigation_urls_.rend()) {
+    download_navigation_ids_.insert(navigating->first);
+  }
+  const std::string destination = path ? util::Utf8FromUtf16(path.get()) : "";
+  if (!downloads_enabled_) {
+    const HRESULT result = args->put_Cancel(TRUE);
+    if (download_event_callback_) {
+      download_event_callback_(
+          {SUCCEEDED(result) ? WebviewDownloadEventKind::DownloadCancelled
+                             : WebviewDownloadEventKind::DownloadFailed,
+           url, destination, 0, total, id,
+           SUCCEEDED(result) ? "" : "download_cancel_failed", "",
+           download_delegate_enabled_});
+    }
+    return result;
+  }
+  if (!download_delegate_enabled_) {
+    // Observe only: WebView2 keeps its native download UI.
+    TrackDownload(id, operation.get(), false);
+    return S_OK;
+  }
+  // A delegate owns the decision and the UI that goes with it.
+  args->put_Handled(TRUE);
+  auto pending = std::make_shared<PendingDownload>();
+  pending->request = {
+      id,
+      url,
+      path ? util::Utf8FromUtf16(
+                 std::filesystem::path(path.get()).filename().wstring())
+           : "",
+      mime ? util::Utf8FromUtf16(mime.get()) : "",
+      disposition ? util::Utf8FromUtf16(disposition.get()) : "",
+      total};
+  pending->args = args;
+  pending->operation = operation;
+  if (FAILED(args->GetDeferral(pending->deferral.put())) ||
+      !pending->deferral) {
+    args->put_Cancel(TRUE);
+    if (download_event_callback_)
+      download_event_callback_({WebviewDownloadEventKind::DownloadFailed, url,
+                                "", 0, total, id, "download_deferral_failed",
+                                "The download could not wait for a decision.",
+                                true});
+    return S_OK;
+  }
+  pending_downloads_[id] = pending;
+  const std::weak_ptr<LifetimeState> weak = lifetime_state_;
+  pending->timeout = ScheduleWebviewTimeout([weak, id]() {
+    const auto state = weak.lock();
+    if (!state || !state->owner)
+      return;
+    const auto found = state->owner->pending_downloads_.find(id);
+    if (found != state->owner->pending_downloads_.end())
+      state->owner->ResolveDownload(found->second,
+                                    {"cancel", "", "download_decision_timeout",
+                                     "The download decision timed out."});
+  });
+  if (pending->timeout == 0 || !download_requested_callback_) {
+    ResolveDownload(pending, {"cancel", "", "download_delegate_unavailable",
+                              "The download delegate is unavailable."});
+    return S_OK;
+  }
+  download_requested_callback_(
+      pending->request, [weak, pending](WebviewDownloadDecision decision) {
+        const auto state = weak.lock();
+        if (state && state->owner)
+          state->owner->ResolveDownload(pending, decision);
+      });
+  return S_OK;
+}
+
+void Webview::ResolveDownload(std::shared_ptr<PendingDownload> pending,
+                              const WebviewDownloadDecision &decision) {
+  if (pending->completed)
+    return;
+  pending->completed = true;
+  CancelWebviewTimeout(pending->timeout);
+  pending_downloads_.erase(pending->request.id);
+  std::string error = decision.error_code;
+  std::string description = decision.description;
+  std::wstring directory, temporary, target;
+  bool proceed = error.empty() && (decision.action == "platformDefault" ||
+                                   decision.action == "saveToFile");
+  if (proceed && decision.action == "saveToFile") {
+    if (!PrepareDownloadTarget(decision.path, directory, temporary, target) ||
+        FAILED(pending->args->put_ResultFilePath(temporary.c_str()))) {
+      proceed = false;
+      error = "invalid_download_destination";
+      description = "The file target must be absolute, new, and inside an "
+                    "existing directory.";
+      RemoveOwnedDownloadDirectory(directory);
+      directory.clear();
+    }
+  }
+  if (proceed) {
+    TrackDownload(pending->request.id, pending->operation.get(), true,
+                  directory, target);
+  } else {
+    const HRESULT cancelled = pending->args->put_Cancel(TRUE);
+    if (FAILED(cancelled) && error.empty())
+      error = "download_cancel_failed";
+    if (decision.action != "cancel" && decision.action != "handledExternally" &&
+        error.empty())
+      error = "invalid_download_decision";
+    const auto kind = !error.empty() ? WebviewDownloadEventKind::DownloadFailed
+                      : decision.action == "handledExternally"
+                          ? WebviewDownloadEventKind::DownloadHandedOff
+                          : WebviewDownloadEventKind::DownloadCancelled;
+    if (download_event_callback_)
+      download_event_callback_({kind, pending->request.url, "", 0,
+                                pending->request.content_length,
+                                pending->request.id, error, description, true});
+  }
+  pending->deferral->Complete();
+  pending->deferral = nullptr;
+  pending->args = nullptr;
+  pending->operation = nullptr;
+}
+
+void Webview::TrackDownload(const std::string &id,
+                            ICoreWebView2DownloadOperation *operation,
+                            bool managed, const std::wstring &directory,
+                            const std::wstring &target) {
+  auto active = std::make_shared<ActiveDownload>();
+  active->id = id;
+  active->operation = operation;
+  active->managed = managed;
+  active->temporary_directory = directory;
+  active->target = target;
+  active_downloads_[id] = active;
+  const std::weak_ptr<LifetimeState> weak = lifetime_state_;
+  const std::weak_ptr<ActiveDownload> weak_download = active;
+  const HRESULT bytes_result = operation->add_BytesReceivedChanged(
+      Callback<ICoreWebView2BytesReceivedChangedEventHandler>(
+          [weak, weak_download](ICoreWebView2DownloadOperation *,
+                                IUnknown *) -> HRESULT {
+            const auto state = weak.lock();
+            const auto download = weak_download.lock();
+            if (state && state->owner && download)
+              state->owner->ReportDownloadState(download);
+            return S_OK;
+          })
+          .Get(),
+      &active->bytes_token);
+  const HRESULT state_result = operation->add_StateChanged(
+      Callback<ICoreWebView2StateChangedEventHandler>(
+          [weak, weak_download](ICoreWebView2DownloadOperation *,
+                                IUnknown *) -> HRESULT {
+            const auto state = weak.lock();
+            const auto download = weak_download.lock();
+            if (state && state->owner && download)
+              state->owner->ReportDownloadState(download);
+            return S_OK;
+          })
+          .Get(),
+      &active->state_token);
+  if (FAILED(bytes_result) || FAILED(state_result)) {
+    FinishDownload(active, WebviewDownloadEventKind::DownloadFailed,
+                   "download_observer_failed",
+                   "Download progress could not be observed.");
     return;
   }
+  wil::unique_cotaskmem_string uri, path;
+  operation->get_Uri(&uri);
+  operation->get_ResultFilePath(&path);
+  INT64 total = -1;
+  operation->get_TotalBytesToReceive(&total);
+  if (download_event_callback_)
+    download_event_callback_({WebviewDownloadEventKind::DownloadStarted,
+                              uri ? util::Utf8FromUtf16(uri.get()) : "",
+                              path ? util::Utf8FromUtf16(path.get()) : "", 0,
+                              total, id, "", "", managed});
+}
 
-  const std::weak_ptr<LifetimeState> weak_state = lifetime_state_;
-  EventRegistrationToken bytes_received_token{};
-  download->add_BytesReceivedChanged(
-      Callback<ICoreWebView2BytesReceivedChangedEventHandler>(
-          [weak_state](ICoreWebView2DownloadOperation *download,
-                       IUnknown *args) -> HRESULT {
-            const std::shared_ptr<LifetimeState> state = weak_state.lock();
-            if (state && state->owner &&
-                state->owner->download_event_callback_) {
-              INT64 recvd = 0;
-              download->get_BytesReceived(&recvd);
-              INT64 total = 0;
-              download->get_TotalBytesToReceive(&total);
+void Webview::ReportDownloadState(
+    const std::shared_ptr<ActiveDownload> &download) {
+  if (download->completed)
+    return;
+  COREWEBVIEW2_DOWNLOAD_STATE state;
+  if (FAILED(download->operation->get_State(&state))) {
+    FinishDownload(download, WebviewDownloadEventKind::DownloadFailed,
+                   "download_state_failed");
+    return;
+  }
+  if (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) {
+    if (!download->target.empty()) {
+      const std::wstring temporary =
+          (std::filesystem::path(download->temporary_directory) / L"payload")
+              .wstring();
+      if (!MoveFileW(temporary.c_str(), download->target.c_str())) {
+        FinishDownload(download, WebviewDownloadEventKind::DownloadFailed,
+                       "download_publish_failed",
+                       "Saving the completed download failed; existing files "
+                       "were not replaced.");
+        return;
+      }
+    }
+    FinishDownload(download, WebviewDownloadEventKind::DownloadCompleted);
+    return;
+  }
+  if (state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason =
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+    if (FAILED(download->operation->get_InterruptReason(&reason))) {
+      FinishDownload(download, WebviewDownloadEventKind::DownloadFailed,
+                     "download_interrupted");
+      return;
+    }
+    FinishDownload(
+        download,
+        reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
+            ? WebviewDownloadEventKind::DownloadCancelled
+            : WebviewDownloadEventKind::DownloadFailed,
+        reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
+            ? ""
+            : std::to_string(static_cast<int>(reason)));
+    return;
+  }
+  wil::unique_cotaskmem_string uri, path;
+  INT64 bytes = 0, total = -1;
+  download->operation->get_Uri(&uri);
+  download->operation->get_ResultFilePath(&path);
+  download->operation->get_BytesReceived(&bytes);
+  download->operation->get_TotalBytesToReceive(&total);
+  if (download_event_callback_)
+    download_event_callback_({WebviewDownloadEventKind::DownloadProgress,
+                              uri ? util::Utf8FromUtf16(uri.get()) : "",
+                              path ? util::Utf8FromUtf16(path.get()) : "",
+                              bytes, total, download->id, "", "",
+                              download->managed});
+}
 
-              wil::unique_cotaskmem_string uri;
-              download->get_Uri(&uri);
-              wil::unique_cotaskmem_string resultFilePath;
-              download->get_ResultFilePath(&resultFilePath);
-              state->owner->download_event_callback_(
-                  {WebviewDownloadEventKind::DownloadProgress,
-                   util::Utf8FromUtf16(uri.get()),
-                   util::Utf8FromUtf16(resultFilePath.get()), recvd, total});
-            }
-            return S_OK;
-          })
-          .Get(),
-      &bytes_received_token);
+void Webview::FinishDownload(const std::shared_ptr<ActiveDownload> &download,
+                             WebviewDownloadEventKind kind,
+                             const std::string &error,
+                             const std::string &description) {
+  if (download->completed)
+    return;
+  download->completed = true;
+  download->operation->remove_BytesReceivedChanged(download->bytes_token);
+  download->operation->remove_StateChanged(download->state_token);
+  // A reported terminal failure must not later resume silently. Detach first
+  // so Cancel cannot turn this failure into a reentrant cancellation result.
+  if (kind == WebviewDownloadEventKind::DownloadFailed)
+    download->operation->Cancel();
+  wil::unique_cotaskmem_string uri, path;
+  INT64 bytes = 0, total = -1;
+  download->operation->get_Uri(&uri);
+  download->operation->get_ResultFilePath(&path);
+  download->operation->get_BytesReceived(&bytes);
+  download->operation->get_TotalBytesToReceive(&total);
+  const std::string result_path =
+      !download->target.empty()
+          ? (kind == WebviewDownloadEventKind::DownloadCompleted
+                 ? util::Utf8FromUtf16(download->target)
+                 : "")
+          : (path ? util::Utf8FromUtf16(path.get()) : "");
+  RemoveOwnedDownloadDirectory(download->temporary_directory);
+  active_downloads_.erase(download->id);
+  if (download_event_callback_)
+    download_event_callback_({kind, uri ? util::Utf8FromUtf16(uri.get()) : "",
+                              result_path, bytes, total, download->id, error,
+                              description, download->managed});
+}
 
-  EventRegistrationToken state_changed_token{};
-  download->add_StateChanged(
-      Callback<ICoreWebView2StateChangedEventHandler>(
-          [weak_state](ICoreWebView2DownloadOperation *download,
-                       IUnknown *args) -> HRESULT {
-            COREWEBVIEW2_DOWNLOAD_STATE state;
-            download->get_State(&state);
-            switch (state) {
-            case COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS:
-              break;
-            case COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED:
-              // Here developer can take different actions based on
-              // `download->InterruptReason`. For example, show an error
-              // message to the end user.
-              break;
-            case COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED: {
-              const std::shared_ptr<LifetimeState> lifetime = weak_state.lock();
-              if (lifetime && lifetime->owner &&
-                  lifetime->owner->download_event_callback_) {
-                wil::unique_cotaskmem_string uri;
-                download->get_Uri(&uri);
-                wil::unique_cotaskmem_string resultFilePath;
-                download->get_ResultFilePath(&resultFilePath);
-                INT64 recvd = 0;
-                download->get_BytesReceived(&recvd);
-                INT64 total = 0;
-                download->get_TotalBytesToReceive(&total);
-                lifetime->owner->download_event_callback_(
-                    {WebviewDownloadEventKind::DownloadCompleted,
-                     util::Utf8FromUtf16(uri.get()),
-                     util::Utf8FromUtf16(resultFilePath.get()), recvd, total});
-              }
-              break;
-            }
-            }
-            return S_OK;
-          })
-          .Get(),
-      &state_changed_token);
+void Webview::CancelPendingDownloads() {
+  const auto pending = pending_downloads_;
+  for (const auto &entry : pending)
+    ResolveDownload(entry.second, {});
+}
+
+void Webview::DisposeDownloads() {
+  for (const auto &entry : deferred_download_navigation_errors_)
+    CancelWebviewTimeout(entry.second.timer);
+  deferred_download_navigation_errors_.clear();
+  navigation_urls_.clear();
+  download_navigation_ids_.clear();
+  CancelPendingDownloads();
+  const auto active = active_downloads_;
+  for (const auto &entry : active) {
+    if (entry.second->managed)
+      entry.second->operation->Cancel();
+    FinishDownload(entry.second, WebviewDownloadEventKind::DownloadCancelled);
+  }
 }
 
 } // namespace webview_all_windows

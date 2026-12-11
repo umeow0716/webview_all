@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -26,6 +26,7 @@ void main() {
 
   tearDown(() async {
     try {
+      await WindowsWebViewCookieManager.resetSharedCookieController();
       await _disposeTestControllers();
     } finally {
       _clearWindowsWebViewCreationMock();
@@ -120,6 +121,48 @@ void main() {
     expect(getContentCalls, 1);
   });
 
+  test(
+    'selective clearing uses only native category flags without a renderer',
+    () async {
+      var created = 0;
+      final masks = <int>[];
+      _mockWindowsWebViewCreation(
+        beforeCreateWebView: () async {
+          created++;
+        },
+      );
+      const channel = MethodChannel('com.abandoft.webview_all_windows/data');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        masks.add(call.arguments as int);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final manager = WindowsWebViewDataManager(
+        const PlatformWebViewDataManagerCreationParams(),
+      );
+      expect(
+        (await manager.getCapabilities()).canClear({WebViewDataType.cookies}),
+        isTrue,
+      );
+      final result = await manager.clearWebsiteData(
+        dataTypes: {
+          WebViewDataType.cookies,
+          WebViewDataType.localStorage,
+          WebViewDataType.sessionStorage,
+        },
+      );
+      expect(masks, [0, 0x44]);
+      expect(created, 0);
+      expect(result.clearedDataTypes, {
+        WebViewDataType.cookies,
+        WebViewDataType.localStorage,
+      });
+      expect(result.unsupportedDataTypes, {WebViewDataType.sessionStorage});
+    },
+  );
+
   test('registerWith sets the Windows WebView platform implementation', () {
     final WebViewPlatform? previousInstance = WebViewPlatform.instance;
     addTearDown(() {
@@ -132,6 +175,229 @@ void main() {
 
     expect(WebViewPlatform.instance, isA<WindowsWebViewPlatform>());
   });
+
+  test(
+    'full-document capture bounds native dimensions and decodes PNG data',
+    () async {
+      final controller = _createNativeController();
+      await controller.initialize();
+      final calls = <MethodCall>[];
+      var width = 500.2;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        MethodChannel('$windowsWebViewChannelPrefix/$_activeMockTextureId'),
+        (call) async {
+          calls.add(call);
+          if (call.method == 'captureLayoutMetrics') {
+            return jsonEncode({
+              'cssContentSize': {'width': width, 'height': 1800.1},
+            });
+          }
+          if (call.method == 'captureFullDocument') {
+            return jsonEncode({
+              'data': base64Encode([1, 2, 3]),
+            });
+          }
+          throw MissingPluginException();
+        },
+      );
+      expect(await controller.captureFullDocument(), [1, 2, 3]);
+      expect(calls.last.arguments, {'width': 501.0, 'height': 1801.0});
+      calls.clear();
+      width = 16000000;
+      await expectLater(controller.captureFullDocument(), throwsStateError);
+      expect(calls.map((call) => call.method), ['captureLayoutMetrics']);
+    },
+  );
+
+  test(
+    'download delegate preserves native request and reports saved result',
+    () async {
+      final controller = _createWindowsController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final requests = <WebViewDownloadRequest>[];
+      final progress = <WebViewDownloadProgress>[];
+      final results = <WebViewDownloadResult>[];
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (request) {
+            requests.add(request);
+            return const WebViewDownloadDecision.saveToFile(
+              r'C:\chosen\saved.txt',
+            );
+          },
+          onDownloadProgress: progress.add,
+          onDownloadResult: results.add,
+        ),
+      );
+      expect(
+        await _invokeWindowsWebViewMethod(
+          'downloadRequested',
+          <String, Object?>{
+            'id': 'one',
+            'url': 'blob:https://example.test/resource',
+            'suggestedFilename': 'source.txt',
+            'mimeType': 'text/plain',
+            'contentDisposition': 'attachment',
+            'contentLength': -1,
+          },
+        ),
+        <String, Object?>{
+          'action': 'saveToFile',
+          'path': r'C:\chosen\saved.txt',
+        },
+      );
+      expect(requests.single.contentLength, isNull);
+      expect(requests.single.url, 'blob:https://example.test/resource');
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'downloadEvent',
+        'value': <String, Object?>{
+          'id': 'one',
+          'managed': true,
+          'kind': 2,
+          'url': requests.single.url,
+          'resultFilePath': '',
+          'bytesReceived': 42,
+          'totalBytesToReceive': -1,
+        },
+      });
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'downloadEvent',
+        'value': <String, Object?>{
+          'id': 'one',
+          'managed': true,
+          'kind': 1,
+          'url': requests.single.url,
+          'resultFilePath': r'C:\chosen\saved.txt',
+          'bytesReceived': 42,
+          'totalBytesToReceive': 42,
+        },
+      });
+      expect(progress.single.bytesReceived, 42);
+      expect(progress.single.totalBytes, isNull);
+      expect(results.single.status, WebViewDownloadStatus.completed);
+      expect(results.single.path, r'C:\chosen\saved.txt');
+    },
+  );
+
+  test(
+    'download handler failures cancel instead of replaying navigation',
+    () async {
+      final loaded = <String>[];
+      _mockWindowsWebViewCreation(onLoadUrl: loaded.add);
+      final controller = _createWindowsController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final results = <WebViewDownloadResult>[];
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (_) => throw StateError('host refused'),
+          onDownloadResult: results.add,
+        ),
+      );
+      final decision =
+          await _invokeWindowsWebViewMethod(
+                'downloadRequested',
+                <String, Object?>{
+                  'id': 'bad',
+                  'url': 'https://example.test/attachment',
+                },
+              )
+              as Map;
+      expect(decision['action'], 'cancel');
+      expect(decision['errorCode'], 'download_decision_failed');
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'downloadEvent',
+        'value': <String, Object?>{
+          'id': 'bad',
+          'managed': true,
+          'kind': 4,
+          'url': 'https://example.test/attachment',
+          'resultFilePath': '',
+          'bytesReceived': 0,
+          'totalBytesToReceive': -1,
+          'errorCode': 'download_decision_failed',
+          'description': 'host refused',
+        },
+      });
+      expect(results.single.status, WebViewDownloadStatus.failed);
+      expect(loaded, isEmpty);
+    },
+  );
+
+  test(
+    'removing delegate cancels pending native decisions without losing owner',
+    () async {
+      final controller = _createWindowsController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final ready = Completer<void>();
+      final choice = Completer<WebViewDownloadDecision>();
+      final results = <WebViewDownloadResult>[];
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (_) {
+            ready.complete();
+            return choice.future;
+          },
+          onDownloadResult: results.add,
+        ),
+      );
+      final response = _invokeWindowsWebViewMethod(
+        'downloadRequested',
+        <String, Object?>{'id': 'pending', 'url': 'https://example.test/file'},
+      );
+      await ready.future;
+      await controller.setDownloadDelegate(null);
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'downloadEvent',
+        'value': <String, Object?>{
+          'id': 'pending',
+          'managed': true,
+          'kind': 3,
+          'url': 'https://example.test/file',
+          'resultFilePath': '',
+          'bytesReceived': 0,
+          'totalBytesToReceive': -1,
+        },
+      });
+      expect((await response as Map)['action'], 'cancel');
+      expect(results.single.status, WebViewDownloadStatus.cancelled);
+      choice.complete(const WebViewDownloadDecision.platformDefault());
+    },
+  );
+
+  test(
+    'dispose cancels a pending download without waiting for host UI',
+    () async {
+      final controller = _createWindowsController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final ready = Completer<void>();
+      final choice = Completer<WebViewDownloadDecision>();
+      final results = <WebViewDownloadResult>[];
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (_) {
+            ready.complete();
+            return choice.future;
+          },
+          onDownloadResult: results.add,
+        ),
+      );
+      final response = _invokeWindowsWebViewMethod(
+        'downloadRequested',
+        <String, Object?>{'id': 'dispose', 'url': 'https://example.test/file'},
+      );
+      await ready.future;
+      await controller.dispose();
+      expect((await response as Map)['action'], 'cancel');
+      expect(results.single.status, WebViewDownloadStatus.cancelled);
+      choice.complete(const WebViewDownloadDecision.platformDefault());
+    },
+  );
 
   _widgetTest('synchronizes native focus without refocusing the page', (
     tester,
@@ -391,6 +657,9 @@ void main() {
       expect(clearCalls, 1);
       expect(createCalls, 0);
       expect(environmentOptions, isNotNull);
+      expect(environmentOptions!.userDataPath, isNull);
+      expect(environmentOptions!.browserExePath, isNull);
+      expect(environmentOptions!.additionalArguments, isNull);
     },
   );
 
@@ -417,6 +686,205 @@ void main() {
       environmentOptions?.additionalArguments,
       '--disable-features=Example',
     );
+  });
+
+  test('website-data configuration conflicts do not clear data', () async {
+    var clearCalls = 0;
+    var createCalls = 0;
+    _mockWindowsWebViewCreation(
+      beforeCreateWebView: () async => createCalls += 1,
+      ensureEnvironmentFailureCode: 'environment_configuration_conflict',
+      onClearAllWebsiteData: () {
+        clearCalls += 1;
+        return true;
+      },
+    );
+    final manager = WindowsWebViewDataManager(
+      const WindowsWebViewDataManagerCreationParams(
+        userDataPath: r'C:\OtherProfile',
+      ),
+    );
+
+    final result = await manager.clearAllWebsiteData();
+
+    expect(clearCalls, 0);
+    expect(createCalls, 0);
+    expect(result.clearedDataTypes, isEmpty);
+    expect(result.failures, hasLength(6));
+    expect(
+      result.failures.values,
+      everyElement(contains('environment_configuration_conflict')),
+    );
+  });
+
+  test(
+    'origin-data queries use the configured environment before creating a view',
+    () async {
+      final calls = <String>[];
+      WindowsEnvironmentOptions? environmentOptions;
+      _mockWindowsWebViewCreation(
+        onEnsureEnvironment: (options) {
+          calls.add('ensure');
+          environmentOptions = options;
+        },
+        beforeCreateWebView: () async => calls.add('create'),
+        onDisposeWebView: () => calls.add('dispose'),
+      );
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final channel = MethodChannel(
+        '$windowsWebViewChannelPrefix/$_activeMockTextureId',
+      );
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'queryOriginData');
+        expect(jsonDecode(call.arguments as String), {
+          'origin': 'https://example.test',
+        });
+        calls.add('query');
+        return jsonEncode({
+          'usageBreakdown': [
+            {'storageType': 'local_storage', 'usage': 42},
+          ],
+        });
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final manager = WindowsWebViewDataManager(
+        const WindowsWebViewDataManagerCreationParams(
+          userDataPath: r'C:\AppData\WebView2',
+          browserExePath: r'C:\Runtime',
+          additionalArguments: '--disable-features=Example',
+        ),
+      );
+
+      final records = await manager.getWebsiteDataRecords(
+        target: WebViewDataTarget.origin(Uri.parse('https://example.test')),
+        dataTypes: {WebViewDataType.localStorage},
+      );
+
+      expect(calls, ['ensure', 'create', 'query', 'dispose']);
+      expect(environmentOptions?.userDataPath, r'C:\AppData\WebView2');
+      expect(environmentOptions?.browserExePath, r'C:\Runtime');
+      expect(
+        environmentOptions?.additionalArguments,
+        '--disable-features=Example',
+      );
+      expect(records?.single.sizeBytes, 42);
+    },
+  );
+
+  test(
+    'origin-data configuration conflicts do not create or query a view',
+    () async {
+      var created = 0;
+      _mockWindowsWebViewCreation(
+        ensureEnvironmentFailureCode: 'environment_configuration_conflict',
+        beforeCreateWebView: () async => created++,
+      );
+      final manager = WindowsWebViewDataManager(
+        const WindowsWebViewDataManagerCreationParams(
+          userDataPath: r'C:\OtherProfile',
+        ),
+      );
+
+      final records = await manager.getWebsiteDataRecords(
+        target: WebViewDataTarget.origin(Uri.parse('https://example.test')),
+      );
+
+      expect(created, 0);
+      expect(records, isNull);
+    },
+  );
+
+  test('website-data consumers wait for initialization failure', () async {
+    final initialization = Completer<void>();
+    final requested = Completer<void>();
+    var ensureCalls = 0;
+    var clearCalls = 0;
+    _mockWindowsWebViewCreation(
+      beforeEnsureEnvironment: () => initialization.future,
+      onEnsureEnvironment: (_) {
+        ensureCalls += 1;
+        if (ensureCalls == 2) requested.complete();
+      },
+      ensureEnvironmentFailureCode: 'environment_creation_failed',
+      onClearAllWebsiteData: () {
+        clearCalls += 1;
+        return true;
+      },
+    );
+    final first = WindowsWebViewDataManager(
+      const PlatformWebViewDataManagerCreationParams(),
+    ).clearAllWebsiteData();
+    final second = WindowsWebViewDataManager(
+      const PlatformWebViewDataManagerCreationParams(),
+    ).clearAllWebsiteData();
+    await requested.future;
+    expect(clearCalls, 0);
+
+    initialization.complete();
+    final results = await Future.wait(<Future<WebViewDataClearingResult>>[
+      first,
+      second,
+    ]);
+
+    expect(clearCalls, 0);
+    for (final result in results) {
+      expect(result.clearedDataTypes, isEmpty);
+      expect(result.failures, hasLength(6));
+      expect(
+        result.failures.values,
+        everyElement(contains('environment_creation_failed')),
+      );
+    }
+  });
+
+  test(
+    'ordinary cookie managers share a live store without requesting default options',
+    () async {
+      var ensureCalls = 0;
+      var createCalls = 0;
+      var disposeCalls = 0;
+      _mockWindowsWebViewCreation(
+        beforeCreateWebView: () async => createCalls += 1,
+        onEnsureEnvironment: (_) => ensureCalls += 1,
+        onClearCookies: () => true,
+        onDisposeWebView: () => disposeCalls += 1,
+      );
+      final manager = WindowsWebViewCookieManager(
+        const PlatformWebViewCookieManagerCreationParams(),
+      );
+
+      expect(await manager.clearCookies(), isTrue);
+
+      expect(ensureCalls, 0);
+      expect(createCalls, 1);
+      expect(disposeCalls, 0);
+      final second = WindowsWebViewCookieManager(
+        const PlatformWebViewCookieManagerCreationParams(),
+      );
+      await second.clearCookies();
+      expect(createCalls, 1);
+      await WindowsWebViewCookieManager.resetSharedCookieController();
+      expect(disposeCalls, 1);
+    },
+  );
+
+  test('failed ordinary cookie-store initialization can be retried', () async {
+    var attempts = 0;
+    _mockWindowsWebViewCreation(
+      beforeCreateWebView: () async {
+        if (++attempts == 1) throw PlatformException(code: 'creation_failed');
+      },
+    );
+    final manager = WindowsWebViewCookieManager(
+      const PlatformWebViewCookieManagerCreationParams(),
+    );
+    await expectLater(
+      manager.clearCookies(),
+      throwsA(isA<PlatformException>()),
+    );
+    await manager.clearCookies();
+    expect(attempts, 2);
   });
 
   test(
@@ -505,6 +973,111 @@ void main() {
     });
 
     await expectLater(result, completion(7));
+  });
+
+  test(
+    'a javaScript channel message names the document WebView2 reports, as the main frame',
+    () async {
+      _mockWindowsWebViewCreation();
+      final WindowsWebViewController controller = _createWindowsController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final received = <JavaScriptMessage>[];
+      await controller.addJavaScriptChannel(
+        JavaScriptChannelParams(
+          name: 'Bridge',
+          onMessageReceived: received.add,
+        ),
+      );
+
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'webMessageReceived',
+        'value': jsonEncode(<String, Object?>{
+          '__windows_webview_all_type': 'javascriptChannel',
+          'channelName': 'Bridge',
+          'message': 'hi',
+        }),
+        'source': 'https://a.example/page',
+      });
+      await _flushAsyncEvents();
+
+      expect(received, hasLength(1));
+      expect(received.single.message, 'hi');
+      expect(received.single.sourceUrl, 'https://a.example/page');
+      expect(received.single.isMainFrame, isTrue);
+    },
+  );
+
+  for (final Object? source in <Object?>[null, '', 42]) {
+    test('a channel message with unavailable source ($source) is still from '
+        'the main frame', () async {
+      final WindowsWebViewController controller = _createWindowsController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final received = <JavaScriptMessage>[];
+      await controller.addJavaScriptChannel(
+        JavaScriptChannelParams(
+          name: 'Bridge',
+          onMessageReceived: received.add,
+        ),
+      );
+
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'webMessageReceived',
+        'value': jsonEncode(<String, Object?>{
+          '__windows_webview_all_type': 'javascriptChannel',
+          'channelName': 'Bridge',
+          'message': 'hi',
+        }),
+        if (source != null) 'source': source,
+      });
+      await _flushAsyncEvents();
+
+      expect(received, hasLength(1));
+      expect(received.single.message, 'hi');
+      expect(received.single.sourceUrl, isNull);
+      expect(received.single.isMainFrame, isTrue);
+    });
+  }
+
+  test('channel sender metadata comes from the native event, not the payload '
+      'or current URL', () async {
+    final controller = _createWindowsController(
+      const PlatformWebViewControllerCreationParams(),
+    );
+    final received = <JavaScriptMessage>[];
+    await controller.addJavaScriptChannel(
+      JavaScriptChannelParams(name: 'Bridge', onMessageReceived: received.add),
+    );
+    await _emitWindowsWebViewEvent(<String, Object?>{
+      'type': 'urlChanged',
+      'value': 'https://current.example/next',
+    });
+    for (final String? source in <String?>[
+      'https://sender.example/old',
+      null,
+    ]) {
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'webMessageReceived',
+        'value': jsonEncode(<String, Object?>{
+          '__windows_webview_all_type': 'javascriptChannel',
+          'channelName': 'Bridge',
+          'message': 'hi',
+          'source': 'https://forged.example/',
+          'sourceUrl': 'https://forged.example/',
+          'isMainFrame': false,
+        }),
+        if (source != null) 'source': source,
+      });
+    }
+    await _flushAsyncEvents();
+
+    expect(await controller.currentUrl(), 'https://current.example/next');
+    expect(received.map((message) => message.sourceUrl), <String?>[
+      'https://sender.example/old',
+      null,
+    ]);
+    expect(received.every((message) => message.isMainFrame == true), isTrue);
   });
 
   test('registers and removes document-start user scripts', () async {
@@ -613,6 +1186,7 @@ void main() {
       controller.securityStateChanged.drain<void>(),
       controller.title.drain<void>(),
       controller.webMessage.drain<void>(),
+      controller.webMessageWithSource.drain<void>(),
       controller.containsFullScreenElementChanged.drain<void>(),
     ];
 
@@ -629,6 +1203,151 @@ void main() {
       },
     );
     expect(response, isNull);
+  });
+
+  for (final String? activeStream in <String?>[null, 'legacy', 'withSource']) {
+    test('unread message streams do not buffer values or errors '
+        '(active stream: $activeStream)', () async {
+      final native_webview.WebviewController controller =
+          _createNativeController();
+      await controller.initialize();
+
+      final legacyValues = <dynamic>[];
+      final sourceValues = <({dynamic value, String? source})>[];
+      final legacyErrors = <Object>[];
+      final sourceErrors = <Object>[];
+      StreamSubscription<dynamic>? legacySubscription;
+      StreamSubscription<({dynamic value, String? source})>? sourceSubscription;
+      if (activeStream == 'legacy') {
+        legacySubscription = controller.webMessage.listen(
+          legacyValues.add,
+          onError: legacyErrors.add,
+        );
+      } else if (activeStream == 'withSource') {
+        sourceSubscription = controller.webMessageWithSource.listen(
+          sourceValues.add,
+          onError: sourceErrors.add,
+        );
+      }
+
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'webMessageReceived',
+        'value': 'not JSON',
+      });
+      for (var i = 0; i < 500; i++) {
+        await _emitWindowsWebViewEvent(<String, Object?>{
+          'type': 'webMessageReceived',
+          'value': jsonEncode(i),
+        });
+      }
+      await _flushAsyncEvents();
+
+      legacySubscription ??= controller.webMessage.listen(
+        legacyValues.add,
+        onError: legacyErrors.add,
+      );
+      sourceSubscription ??= controller.webMessageWithSource.listen(
+        sourceValues.add,
+        onError: sourceErrors.add,
+      );
+      await _flushAsyncEvents();
+
+      final expectedValues = List<int>.generate(500, (int index) => index);
+      expect(legacyValues, activeStream == 'legacy' ? expectedValues : isEmpty);
+      expect(
+        sourceValues.map((event) => event.value),
+        activeStream == 'withSource' ? expectedValues : isEmpty,
+      );
+      expect(
+        legacyErrors,
+        activeStream == 'legacy' ? <Matcher>[isA<FormatException>()] : isEmpty,
+      );
+      expect(
+        sourceErrors,
+        activeStream == 'withSource'
+            ? <Matcher>[isA<FormatException>()]
+            : isEmpty,
+      );
+
+      // A late listener still receives new messages after the discarded burst.
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'webMessageReceived',
+        'value': '500',
+        'source': 'https://sender.example/page',
+      });
+      await _flushAsyncEvents();
+      expect(legacyValues.last, 500);
+      expect(legacyValues, hasLength(activeStream == 'legacy' ? 501 : 1));
+      expect(sourceValues.last, (
+        value: 500,
+        source: 'https://sender.example/page',
+      ));
+      expect(sourceValues, hasLength(activeStream == 'withSource' ? 501 : 1));
+
+      await legacySubscription.cancel();
+      await sourceSubscription.cancel();
+    });
+  }
+
+  test('both message streams recover from a decoding error and tolerate '
+      'invalid source metadata without duplicating messages', () async {
+    final controller = _createNativeController();
+    await controller.initialize();
+    final legacyValues = <dynamic>[];
+    final sourceValues = <({dynamic value, String? source})>[];
+    final legacyErrors = <(Object, StackTrace)>[];
+    final sourceErrors = <(Object, StackTrace)>[];
+    final legacySubscription = controller.webMessage.listen(
+      legacyValues.add,
+      onError: (Object error, StackTrace stackTrace) {
+        legacyErrors.add((error, stackTrace));
+      },
+    );
+    final sourceSubscription = controller.webMessageWithSource.listen(
+      sourceValues.add,
+      onError: (Object error, StackTrace stackTrace) {
+        sourceErrors.add((error, stackTrace));
+      },
+    );
+
+    await _emitWindowsWebViewEvent(<String, Object?>{
+      'type': 'webMessageReceived',
+      'value': 'not JSON',
+    });
+    for (final Object? source in <Object?>[
+      42,
+      '',
+      null,
+      'https://sender.example/',
+    ]) {
+      await _emitWindowsWebViewEvent(<String, Object?>{
+        'type': 'webMessageReceived',
+        'value': jsonEncode(<String, Object?>{'text': 'hi'}),
+        if (source != null) 'source': source,
+      });
+    }
+    await _flushAsyncEvents();
+
+    expect(legacyErrors, hasLength(1));
+    expect(sourceErrors, hasLength(1));
+    expect(legacyErrors.single.$1, isA<FormatException>());
+    expect(sourceErrors.single.$1, same(legacyErrors.single.$1));
+    expect(sourceErrors.single.$2, same(legacyErrors.single.$2));
+    expect(legacyErrors.single.$2.toString(), isNotEmpty);
+    expect(
+      legacyValues,
+      List<Map<String, Object?>>.filled(4, <String, Object?>{'text': 'hi'}),
+    );
+    expect(sourceValues.map((event) => event.value), legacyValues);
+    expect(sourceValues.map((event) => event.source), <String?>[
+      null,
+      null,
+      null,
+      'https://sender.example/',
+    ]);
+
+    await legacySubscription.cancel();
+    await sourceSubscription.cancel();
   });
 
   test('native controller can retry after an initialization failure', () async {
@@ -819,6 +1538,219 @@ void main() {
     expect(attachmentStates, <bool>[true, false, true]);
   });
 
+  _widgetTest(
+    'button events carry current coordinates after the view moves under the pointer',
+    (tester) async {
+      final buttons = <WindowsPointerButtonData>[];
+      _mockWindowsWebViewCreation(onSetPointerButton: buttons.add);
+      final controller = _createNativeController();
+      await controller.initialize();
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final offset = ValueNotifier<Offset>(const Offset(100, 80));
+      addTearDown(offset.dispose);
+      final child = SizedBox(
+        width: 200,
+        height: 100,
+        child: native_webview.Webview(controller),
+      );
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: ValueListenableBuilder<Offset>(
+            valueListenable: offset,
+            child: child,
+            builder: (_, value, child) => Stack(
+              children: [
+                Positioned(left: value.dx, top: value.dy, child: child!),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      await mouse.moveTo(const Offset(140, 110));
+      offset.value = const Offset(120, 95);
+      await tester.pumpAndSettle();
+      await mouse.down(const Offset(140, 110));
+      await mouse.up();
+      await mouse.removePointer();
+      await tester.pump();
+      expect(buttons, hasLength(2));
+      expect(buttons.map((v) => v.isDown), [true, false]);
+      for (final event in buttons) {
+        expect(event.position!.x, 20);
+        expect(event.position!.y, 15);
+      }
+    },
+  );
+
+  _widgetTest(
+    'native origin follows retained ancestor movement without resizing',
+    (tester) async {
+      final sizes = <WindowsSizeData>[];
+      _mockWindowsWebViewCreation(onSetSize: sizes.add);
+      final controller = _createNativeController();
+      await controller.initialize();
+      tester.view.devicePixelRatio = 2;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final offset = ValueNotifier<Offset>(Offset.zero);
+      addTearDown(offset.dispose);
+      final child = RepaintBoundary(
+        child: SizedBox(
+          width: 200,
+          height: 80,
+          child: native_webview.Webview(controller),
+        ),
+      );
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: [
+              Positioned(
+                left: 25,
+                top: 35,
+                child: ValueListenableBuilder<Offset>(
+                  valueListenable: offset,
+                  child: child,
+                  builder: (_, value, child) =>
+                      Transform.translate(offset: value, child: child),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(sizes.last.origin!.x, 50);
+      expect(sizes.last.origin!.y, 70);
+      final width = sizes.last.width, height = sizes.last.height;
+      final count = sizes.length;
+      offset.value = const Offset(45, -10);
+      await tester.pumpAndSettle();
+      expect(sizes.last.origin!.x, 140);
+      expect(sizes.last.origin!.y, 50);
+      expect(sizes.last.width, width);
+      expect(sizes.last.height, height);
+      expect(sizes.length, count + 1);
+      await tester.pump();
+      await tester.pump();
+      expect(sizes.length, count + 1);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+    },
+  );
+
+  _widgetTest('native geometry includes uniform visual scale and DPI', (
+    tester,
+  ) async {
+    final sizes = <WindowsSizeData>[];
+    _mockWindowsWebViewCreation(onSetSize: sizes.add);
+    final controller = _createNativeController();
+    await controller.initialize();
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          children: [
+            Positioned(
+              left: 30,
+              top: 20,
+              child: Transform.scale(
+                scale: 1.5,
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 200,
+                  height: 80,
+                  child: native_webview.Webview(controller),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(sizes.last.origin!.x, 60);
+    expect(sizes.last.origin!.y, 40);
+    expect(sizes.last.width, 200);
+    expect(sizes.last.height, 80);
+    expect(sizes.last.scaleFactor, 3);
+  });
+
+  _widgetTest('zero scale parks a retained view until it becomes visible', (
+    tester,
+  ) async {
+    final attachments = <bool>[];
+    _mockWindowsWebViewCreation(onSetSurfaceAttached: attachments.add);
+    final controller = _createNativeController();
+    await controller.initialize();
+    final scale = ValueNotifier<double>(1);
+    addTearDown(scale.dispose);
+    final child = SizedBox(
+      width: 200,
+      height: 80,
+      child: native_webview.Webview(controller),
+    );
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: ValueListenableBuilder<double>(
+          valueListenable: scale,
+          child: child,
+          builder: (_, value, child) =>
+              Transform.scale(scale: value, child: child),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(attachments, [true]);
+    scale.value = 0;
+    await tester.pumpAndSettle();
+    expect(attachments, [true, false]);
+    scale.value = 1;
+    await tester.pumpAndSettle();
+    expect(attachments, [true, false, true]);
+  });
+
+  _widgetTest('pending geometry cannot attach a disposed widget', (
+    tester,
+  ) async {
+    final held = Completer<void>();
+    final sizes = <WindowsSizeData>[], attachments = <bool>[];
+    _mockWindowsWebViewCreation(
+      onSetSize: (value) {
+        sizes.add(value);
+        return held.future;
+      },
+      onSetSurfaceAttached: attachments.add,
+    );
+    final controller = _createNativeController();
+    await controller.initialize();
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: SizedBox(
+          width: 200,
+          height: 80,
+          child: native_webview.Webview(controller),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(sizes, hasLength(1));
+    expect(attachments, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    held.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(attachments, isEmpty);
+  });
+
   _widgetTest('native surface updates an explicit scale factor', (
     WidgetTester tester,
   ) async {
@@ -849,41 +1781,6 @@ void main() {
     await tester.pump();
     expect(sizes, isNotEmpty);
     expect(sizes.last.scaleFactor, 2);
-
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump();
-  });
-
-  _widgetTest('native surface reports its window-relative offset', (
-    WidgetTester tester,
-  ) async {
-    final List<Offset> offsets = <Offset>[];
-    _mockWindowsWebViewCreation(onSetSurfaceOffset: offsets.add);
-    final native_webview.WebviewController controller =
-        _createNativeController();
-    await controller.initialize();
-
-    await tester.pumpWidget(
-      Directionality(
-        textDirection: TextDirection.ltr,
-        child: Stack(
-          children: <Widget>[
-            Positioned(
-              left: 37,
-              top: 53,
-              width: 320,
-              height: 240,
-              child: native_webview.Webview(controller, scaleFactor: 1),
-            ),
-          ],
-        ),
-      ),
-    );
-    await tester.pump();
-    await tester.pump();
-
-    expect(offsets, isNotEmpty);
-    expect(offsets.last, const Offset(37, 53));
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
@@ -1346,7 +2243,7 @@ void main() {
 
     expect(loadRequests, hasLength(1));
     expect(loadRequests.single.url, 'https://example.test/form');
-    expect(loadRequests.single.method, 'post');
+    expect(loadRequests.single.method, 'POST');
     expect(
       loadRequests.single.headers,
       'X-Test: yes\r\nContent-Type: application/octet-stream\r\n',
@@ -1498,10 +2395,15 @@ void main() {
     'dispatches console and scroll messages from Windows web messages',
     () async {
       final List<String> addedScripts = <String>[];
+      final List<String> executedScripts = <String>[];
       _mockWindowsWebViewCreation(
         onAddScript: (String script) {
           addedScripts.add(script);
           return 'script-${addedScripts.length}';
+        },
+        onExecuteScript: (String script) {
+          executedScripts.add(script);
+          return 'null';
         },
       );
 
@@ -1524,6 +2426,17 @@ void main() {
       );
       expect(addedScripts[0], contains('catch (_)'));
       expect(addedScripts[1], contains('__flutterWindowsScrollHookInstalled'));
+      expect(addedScripts[1], contains('new MutationObserver'));
+      expect(
+        addedScripts[1],
+        contains('.observe(document, { childList: true })'),
+      );
+      expect(executedScripts, <String>[addedScripts[1]]);
+
+      await controller.setOnScrollPositionChange(null);
+      await controller.setOnScrollPositionChange(scrollChanges.add);
+      expect(addedScripts, hasLength(2));
+      expect(executedScripts, hasLength(1));
 
       await _emitWindowsWebViewEvent(<String, Object?>{
         'type': 'webMessageReceived',
@@ -2544,6 +3457,61 @@ void main() {
     },
   );
 
+  for (final nativeRequest in [false, true]) {
+    test(
+      'stop cancels pending ${nativeRequest ? 'native' : 'controller'} navigation policy',
+      () async {
+        final loaded = <WindowsLoadRequestData>[];
+        _mockWindowsWebViewCreation(onLoadRequest: loaded.add);
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMessageHandler(
+          _hostApiChannel('stop'),
+          (_) async => _encodePigeonSuccess(),
+        );
+        addTearDown(
+          () => messenger.setMockMessageHandler(_hostApiChannel('stop'), null),
+        );
+        final controller = _createWindowsController(
+          const PlatformWebViewControllerCreationParams(),
+        );
+        final started = Completer<void>();
+        final decision = Completer<NavigationDecision>();
+        final delegate = WindowsNavigationDelegate(
+          const PlatformNavigationDelegateCreationParams(),
+        );
+        await delegate.setOnNavigationRequest((_) {
+          started.complete();
+          return decision.future;
+        });
+        await controller.setPlatformNavigationDelegate(delegate);
+        final Future<Object?> pending = nativeRequest
+            ? _invokeWindowsWebViewMethod(
+                'navigationRequested',
+                <String, Object?>{
+                  'url': 'https://example.test/pending',
+                  'isUserInitiated': true,
+                  'isRedirected': false,
+                },
+              )
+            : controller
+                  .loadRequest(
+                    LoadRequestParams(
+                      uri: Uri.parse('https://example.test/pending'),
+                    ),
+                  )
+                  .then<Object?>((_) => null);
+        await started.future.timeout(const Duration(seconds: 2));
+        await controller.stopLoading();
+        final result = await pending.timeout(const Duration(seconds: 2));
+        if (nativeRequest) expect(result, isFalse);
+        decision.complete(NavigationDecision.navigate);
+        await Future<void>.delayed(Duration.zero);
+        expect(loaded, isEmpty);
+      },
+    );
+  }
+
   test(
     'uses encoded JavaScript channel names in the current document',
     () async {
@@ -2585,6 +3553,43 @@ void main() {
     },
   );
 
+  test('HTML load failures reach Dart and allow a later load', () async {
+    var attempts = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMessageHandler(_hostApiChannel('loadStringContent'), (_) async {
+          if (attempts++ == 0) {
+            return _encodePigeonError(
+              PlatformException(
+                code: 'method_failed',
+                message: 'Loading HTML content failed (HRESULT: 0x80070057).',
+                details: <String, Object?>{
+                  'operation': 'NavigateToString',
+                  'hresult': '0x80070057',
+                },
+              ),
+            );
+          }
+          return _encodePigeonSuccess();
+        });
+    final controller = _createWindowsController(
+      const PlatformWebViewControllerCreationParams(),
+    );
+
+    await expectLater(
+      controller.loadHtmlString('<html>rejected</html>'),
+      throwsA(
+        isA<PlatformException>()
+            .having((error) => error.code, 'code', 'method_failed')
+            .having((error) => error.details, 'details', <String, Object?>{
+              'operation': 'NavigateToString',
+              'hresult': '0x80070057',
+            }),
+      ),
+    );
+    await controller.loadHtmlString('<html>accepted</html>');
+    expect(attempts, 2);
+  });
+
   test('escapes base URLs inserted into HTML', () async {
     final contents = <String>[];
     _mockWindowsWebViewCreation(onLoadStringContent: contents.add);
@@ -2606,31 +3611,168 @@ void main() {
     );
   });
 
-  test('clears managed local mappings before remote navigation', () async {
+  test('keeps a stable virtual host for each local folder', () async {
     final mappings = <WindowsVirtualHostMappingData>[];
     final clearedHosts = <String>[];
+    final loadUrls = <String>[];
     _mockWindowsWebViewCreation(
       onSetVirtualHostNameMapping: mappings.add,
       onClearVirtualHostNameMapping: clearedHosts.add,
+      onLoadUrl: loadUrls.add,
     );
     final Directory tempDir = Directory.systemTemp.createTempSync(
       'webview_all_windows_mapping_test_',
     );
     addTearDown(() => tempDir.deleteSync(recursive: true));
-    final File file = File('${tempDir.path}/index.html')
-      ..writeAsStringSync('<html></html>');
+    final File first = File('${tempDir.path}/first/index.html')
+      ..createSync(recursive: true);
+    final File second = File('${tempDir.path}/second/index.html')
+      ..createSync(recursive: true);
     final controller = _createWindowsController(
       const PlatformWebViewControllerCreationParams(),
     );
 
-    await controller.loadFile(file.absolute.path);
+    await controller.loadFile(first.path);
+    await controller.loadFile(second.path);
     await controller.loadRequest(
       LoadRequestParams(uri: Uri.parse('https://example.test/remote')),
     );
+    await controller.loadHtmlString('<p>Inline page</p>');
+    await controller.loadFile(first.path);
 
-    expect(mappings, hasLength(1));
-    expect(clearedHosts, <String>[mappings.single.hostName]);
+    expect(mappings, hasLength(2));
+    expect(mappings[0].hostName, isNot(mappings[1].hostName));
+    expect(loadUrls.map((url) => Uri.parse(url).host), [
+      mappings[0].hostName,
+      mappings[1].hostName,
+      mappings[0].hostName,
+    ]);
+    expect(clearedHosts, isEmpty);
   });
+
+  test('does not retain virtual hosts for denied local loads', () async {
+    final requestedHosts = <String>[];
+    final mappings = <WindowsVirtualHostMappingData>[];
+    final loadUrls = <String>[];
+    _mockWindowsWebViewCreation(
+      onSetVirtualHostNameMapping: mappings.add,
+      onLoadUrl: loadUrls.add,
+    );
+    final directory = Directory.systemTemp.createTempSync(
+      'webview_all_mapping_',
+    );
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final file = File('${directory.path}/index.html')..createSync();
+    final controller = _createWindowsController(
+      const PlatformWebViewControllerCreationParams(),
+    );
+    final delegate = WindowsNavigationDelegate(
+      const PlatformNavigationDelegateCreationParams(),
+    );
+    var decision = NavigationDecision.prevent;
+    await delegate.setOnNavigationRequest((request) {
+      requestedHosts.add(Uri.parse(request.url).host);
+      return decision;
+    });
+    await controller.setPlatformNavigationDelegate(delegate);
+
+    await controller.loadFile(file.path);
+    expect(mappings, isEmpty);
+    expect(loadUrls, isEmpty);
+
+    decision = NavigationDecision.navigate;
+    await controller.loadFile(file.path);
+    expect(requestedHosts, hasLength(2));
+    expect(requestedHosts.first, isNot(requestedHosts.last));
+    expect(mappings.single.hostName, requestedHosts.last);
+    expect(Uri.parse(loadUrls.single).host, requestedHosts.last);
+  });
+
+  test('retries a failed virtual host registration with a new host', () async {
+    final loadUrls = <String>[];
+    final hosts = <String>[];
+    _mockWindowsWebViewCreation(onLoadUrl: loadUrls.add);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMessageHandler(_hostApiChannel('setVirtualHostNameMapping'), (
+          message,
+        ) async {
+          final args = _decodePigeonArgs(message);
+          hosts.add((args[1]! as WindowsVirtualHostMappingData).hostName);
+          if (hosts.length == 1) {
+            return WindowsWebViewHostApi.pigeonChannelCodec.encodeMessage([
+              'method_failed',
+              'Mapping failed.',
+              null,
+            ]);
+          }
+          return _encodePigeonSuccess();
+        });
+    final directory = Directory.systemTemp.createTempSync(
+      'webview_all_mapping_',
+    );
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final file = File('${directory.path}/index.html')..createSync();
+    final controller = _createWindowsController(
+      const PlatformWebViewControllerCreationParams(),
+    );
+
+    await expectLater(
+      controller.loadFile(file.path),
+      throwsA(isA<PlatformException>()),
+    );
+    expect(loadUrls, isEmpty);
+    await controller.loadFile(file.path);
+
+    expect(hosts, hasLength(2));
+    expect(hosts.first, isNot(hosts.last));
+    expect(Uri.parse(loadUrls.single).host, hosts.last);
+  });
+
+  test(
+    'shares a pending mapping between local loads in the same folder',
+    () async {
+      final started = Completer<void>();
+      final finish = Completer<void>();
+      final nextRequested = Completer<void>();
+      final loadUrls = <String>[];
+      var mappingCount = 0;
+      _mockWindowsWebViewCreation(
+        onLoadUrl: loadUrls.add,
+        onSetVirtualHostNameMapping: (_) async {
+          mappingCount += 1;
+          if (!started.isCompleted) started.complete();
+          await finish.future;
+        },
+      );
+      final directory = Directory.systemTemp.createTempSync(
+        'webview_all_mapping_',
+      );
+      addTearDown(() => directory.deleteSync(recursive: true));
+      final first = File('${directory.path}/first.html')..createSync();
+      final second = File('${directory.path}/second.html')..createSync();
+      final controller = _createWindowsController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final delegate = WindowsNavigationDelegate(
+        const PlatformNavigationDelegateCreationParams(),
+      );
+      await delegate.setOnNavigationRequest((request) {
+        if (request.url.endsWith('/second.html')) nextRequested.complete();
+        return NavigationDecision.navigate;
+      });
+      await controller.setPlatformNavigationDelegate(delegate);
+
+      final firstLoad = controller.loadFile(first.path);
+      await started.future;
+      final secondLoad = controller.loadFile(second.path);
+      await nextRequested.future;
+      finish.complete();
+      await Future.wait([firstLoad, secondLoad]);
+
+      expect(mappingCount, 1);
+      expect(Uri.parse(loadUrls.single).path, '/second.html');
+    },
+  );
 
   test('rejects relative file paths and traversing asset keys', () async {
     final controller = _createWindowsController(
@@ -2717,13 +3859,15 @@ void _mockWindowsWebViewCreation({
   String creationFailureCode = 'environment_creation_failed',
   Object? creationFailureDetails,
   Future<void> Function()? beforeCreateWebView,
+  Future<void> Function()? beforeEnsureEnvironment,
   void Function(WindowsEnvironmentOptions options)? onEnsureEnvironment,
+  String? ensureEnvironmentFailureCode,
   void Function()? onOpenWebView2DownloadPage,
   void Function(int policy)? onSetPopupWindowPolicy,
   void Function(WindowsLoadRequestData request)? onLoadRequest,
   void Function(String url)? onLoadUrl,
   void Function(String content)? onLoadStringContent,
-  void Function(WindowsVirtualHostMappingData mapping)?
+  FutureOr<void> Function(WindowsVirtualHostMappingData mapping)?
   onSetVirtualHostNameMapping,
   void Function(String hostName)? onClearVirtualHostNameMapping,
   String? Function(String script)? onAddScript,
@@ -2733,6 +3877,7 @@ void _mockWindowsWebViewCreation({
   String? Function()? onGetUserAgent,
   void Function()? onClearLocalStorage,
   bool Function()? onClearAllWebsiteData,
+  bool Function()? onClearCookies,
   String? clearAllWebsiteDataFailureCode,
   void Function(bool enabled)? onSetJavaScriptEnabled,
   void Function(bool enabled)? onSetZoomControlEnabled,
@@ -2741,11 +3886,11 @@ void _mockWindowsWebViewCreation({
   FutureOr<void> Function(bool enabled)? onSetBrowserAcceleratorKeysEnabled,
   FutureOr<void> Function(bool enabled)? onSetDownloadsEnabled,
   void Function(bool enabled)? onSetNavigationRequestCallbacksEnabled,
-  void Function(WindowsSizeData size)? onSetSize,
-  void Function(Offset offset)? onSetSurfaceOffset,
+  FutureOr<void> Function(WindowsSizeData size)? onSetSize,
   int setSizeFailureCount = 0,
   void Function(bool attached)? onSetSurfaceAttached,
   void Function(bool focused, int reason)? onSetFocus,
+  void Function(WindowsPointerButtonData button)? onSetPointerButton,
   void Function()? onDisposeWebView,
   void Function({
     required bool alert,
@@ -2763,6 +3908,14 @@ void _mockWindowsWebViewCreation({
   ) async {
     final args = _decodePigeonArgs(message);
     onEnsureEnvironment?.call(args[0]! as WindowsEnvironmentOptions);
+    await beforeEnsureEnvironment?.call();
+    if (ensureEnvironmentFailureCode != null) {
+      return WindowsWebViewHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+        ensureEnvironmentFailureCode,
+        'The shared WebView2 environment could not be ensured.',
+        null,
+      ]);
+    }
     return _encodePigeonSuccess();
   });
   messenger.setMockMessageHandler(_hostApiChannel('createWebView'), (
@@ -2827,7 +3980,7 @@ void _mockWindowsWebViewCreation({
     _hostApiChannel('setVirtualHostNameMapping'),
     (ByteData? message) async {
       final args = _decodePigeonArgs(message);
-      onSetVirtualHostNameMapping?.call(
+      await onSetVirtualHostNameMapping?.call(
         args[1]! as WindowsVirtualHostMappingData,
       );
       return _encodePigeonSuccess();
@@ -2893,6 +4046,13 @@ void _mockWindowsWebViewCreation({
   ) async {
     return WindowsWebViewHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
       onClearAllWebsiteData?.call() ?? true,
+    ]);
+  });
+  messenger.setMockMessageHandler(_hostApiChannel('clearCookies'), (
+    ByteData? message,
+  ) async {
+    return WindowsWebViewHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
+      onClearCookies?.call() ?? false,
     ]);
   });
   messenger.setMockMessageHandler(
@@ -2980,7 +4140,7 @@ void _mockWindowsWebViewCreation({
     ByteData? message,
   ) async {
     final args = _decodePigeonArgs(message);
-    onSetSize?.call(args[1]! as WindowsSizeData);
+    await onSetSize?.call(args[1]! as WindowsSizeData);
     if (remainingSetSizeFailures > 0) {
       remainingSetSizeFailures -= 1;
       return WindowsWebViewHostApi.pigeonChannelCodec.encodeMessage(<Object?>[
@@ -3015,16 +4175,24 @@ void _mockWindowsWebViewCreation({
     return _encodePigeonSuccess();
   });
 
+  messenger.setMockMessageHandler(
+    _hostApiChannel('setCursorPos'),
+    (message) async => _encodePigeonSuccess(),
+  );
+  messenger.setMockMessageHandler(_hostApiChannel('setPointerButton'), (
+    message,
+  ) async {
+    final args = _decodePigeonArgs(message);
+    onSetPointerButton?.call(args[1]! as WindowsPointerButtonData);
+    return _encodePigeonSuccess();
+  });
   messenger.setMockMethodCallHandler(
     MethodChannel('$windowsWebViewChannelPrefix/$_activeMockTextureId'),
-    (MethodCall methodCall) async {
-      if (methodCall.method == 'setSurfaceOffset') {
-        final args = methodCall.arguments! as Map<dynamic, dynamic>;
-        onSetSurfaceOffset?.call(
-          Offset(args['x']! as double, args['y']! as double),
-        );
-      }
-      return null;
+    (MethodCall call) async => switch (call.method) {
+      'setDownloadDelegateEnabled' ||
+      'setCursorLeave' ||
+      'setWebResourceCaptureEnabled' => null,
+      _ => throw MissingPluginException(),
     },
   );
   messenger.setMockMethodCallHandler(
@@ -3077,6 +4245,7 @@ void _clearWindowsWebViewCreationMock() {
   messenger.setMockMessageHandler(_hostApiChannel('getUserAgent'), null);
   messenger.setMockMessageHandler(_hostApiChannel('clearLocalStorage'), null);
   messenger.setMockMessageHandler(_hostApiChannel('clearAllWebsiteData'), null);
+  messenger.setMockMessageHandler(_hostApiChannel('clearCookies'), null);
   messenger.setMockMessageHandler(
     _hostApiChannel('clearAllWebsiteDataForEnvironment'),
     null,
@@ -3101,6 +4270,8 @@ void _clearWindowsWebViewCreationMock() {
     null,
   );
   messenger.setMockMessageHandler(_hostApiChannel('setSize'), null);
+  messenger.setMockMessageHandler(_hostApiChannel('setCursorPos'), null);
+  messenger.setMockMessageHandler(_hostApiChannel('setPointerButton'), null);
   messenger.setMockMessageHandler(_hostApiChannel('setSurfaceAttached'), null);
   messenger.setMockMessageHandler(_hostApiChannel('setFocus'), null);
   messenger.setMockMessageHandler(_hostApiChannel('disposeWebView'), null);

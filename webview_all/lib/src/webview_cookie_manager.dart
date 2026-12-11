@@ -28,6 +28,21 @@ import 'package:webview_platform_interface/webview_platform_interface.dart';
 /// }
 /// ```
 class WebViewCookieManager {
+  /// Queries readable cookie attributes and individual-deletion support.
+  Future<WebViewCookieCapabilities> getCapabilities() =>
+      platform.getCapabilities();
+
+  /// Deletes a cookie by its stored name, domain and path.
+  ///
+  /// Returns true when the operation completes, including when no cookie
+  /// existed, or false when unsupported. URL-only read APIs cannot recover
+  /// the stored domain/path; keep the identity used when creating the cookie.
+  Future<bool> deleteCookie({
+    required String name,
+    required String domain,
+    String path = '/',
+  }) => platform.deleteCookie(name: name, domain: domain, path: path);
+
   /// Constructs a [WebViewCookieManager].
   ///
   /// See [WebViewCookieManager.fromPlatformCreationParams] for setting
@@ -77,18 +92,19 @@ class WebViewCookieManager {
   /// Implementation of [PlatformWebViewCookieManager] for the current platform.
   final PlatformWebViewCookieManager platform;
 
-  /// Clears all cookies for all WebViews.
+  /// Clears cookies in this manager's store.
+  /// Default managers use ordinary shared storage; session managers use the selected store.
   ///
   /// Returns true if cookies were present before clearing, else false.
   Future<bool> clearCookies() => platform.clearCookies();
 
-  /// Sets a cookie for all WebView instances.
+  /// Sets a cookie in this manager's store.
   ///
-  /// This is a no op on iOS versions below 11.
+  /// Optional security and expiry attributes follow the platform store policy.
+  /// Inspect [getCapabilities] before depending on metadata returned by reads.
   Future<void> setCookie(WebViewCookie cookie) => platform.setCookie(cookie);
 
-  /// Gets a list of existing cookie for specified domain from all
-  /// WebView instances of the application.
+  /// Gets cookies visible for [domain] from this manager's store.
   ///
   /// Each platform can have different url requirements. Please check individual
   /// platform implementation for details.

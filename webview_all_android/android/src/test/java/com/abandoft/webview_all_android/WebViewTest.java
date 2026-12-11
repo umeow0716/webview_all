@@ -8,6 +8,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -20,20 +21,39 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.webkit.DownloadListener;
 import android.webkit.ValueCallback;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import androidx.webkit.WebViewFeature;
 import io.flutter.embedding.android.FlutterView;
 import java.util.HashMap;
 import java.util.Map;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 
 public class WebViewTest {
+  @SuppressWarnings("deprecation")
+  @Test
+  public void limitedIncognitoUsesPerViewSettingsWithoutClearingSharedCache() {
+    final PigeonApiWebView api = new TestProxyApiRegistrar().getPigeonApiWebView();
+    final WebView view = mock(WebView.class);
+    final WebSettings settings = mock(WebSettings.class);
+    when(view.getSettings()).thenReturn(settings);
+    api.enableLimitedIncognito(view);
+    verify(settings).setCacheMode(WebSettings.LOAD_NO_CACHE);
+    verify(settings).setSavePassword(false);
+    verify(settings).setSaveFormData(false);
+    verify(view).clearHistory();
+    verify(view).clearFormData();
+    verify(view, never()).clearCache(anyBoolean());
+  }
+
   @Test
   public void pigeon_defaultConstructor() {
     final PigeonApiWebView api = new TestProxyApiRegistrar().getPigeonApiWebView();
 
-    assertTrue(api.pigeon_defaultConstructor() instanceof WebViewProxyApi.WebViewPlatformView);
+    assertTrue(api.pigeon_defaultConstructor(null, java.util.Collections.emptyList()) instanceof WebViewProxyApi.WebViewPlatformView);
   }
 
   @Test
@@ -283,7 +303,11 @@ public class WebViewTest {
 
     final WebView instance = mock(WebView.class);
     final JavaScriptChannel channel = mock(JavaScriptChannel.class);
-    api.addJavaScriptChannel(instance, channel);
+    try (MockedStatic<WebViewFeature> features =
+        org.mockito.Mockito.mockStatic(WebViewFeature.class)) {
+      api.addJavaScriptChannel(instance, channel);
+      features.verify(() -> WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER));
+    }
 
     verify(instance).addJavascriptInterface(channel, channel.javaScriptChannelName);
   }
@@ -384,6 +408,7 @@ public class WebViewTest {
     webView.destroy();
 
     verify(mockApi, times(1)).removeAllDocumentStartJavaScripts(webView);
+    verify(mockApi, times(1)).removeAllJavaScriptChannels(webView);
   }
 
   @Test

@@ -30,7 +30,10 @@ typedef struct _LinuxWebView {
   gint id;
   WebKitUserContentManager *content_manager;
   WebKitWebView *web_view;
+  void *browser_state;
+  GCancellable *pending_load_request;
   GtkWidget *clip_container;
+  GtkWidget *clip_host;
   FlMethodChannel *method_channel;
   FlEventChannel *event_channel;
   gboolean event_listening;
@@ -38,6 +41,7 @@ typedef struct _LinuxWebView {
   gboolean http_auth_callback_enabled;
   gboolean ssl_auth_callback_enabled;
   gboolean permission_callback_enabled;
+  gchar *last_emitted_uri;
   GHashTable *pending_nav_decisions;
   GHashTable *pending_auth_requests;
   GHashTable *pending_permission_requests;
@@ -48,6 +52,8 @@ typedef struct _LinuxWebView {
   GPtrArray *popup_windows;
   GHashTable *js_channel_signal_ids;
   GHashTable *js_channels;
+  GHashTable *js_channel_worlds;
+  gboolean message_metadata_enabled;
   GHashTable *user_scripts;
   GPtrArray *user_script_order;
   GHashTable *captured_web_resources;
@@ -75,6 +81,7 @@ typedef struct _LinuxWebView {
   gint clip_y;
   gint clip_width;
   gint clip_height;
+  cairo_region_t *clip_region;
   gint64 frame_sequence;
   gboolean visible;
   double last_scroll_x;
@@ -96,7 +103,11 @@ typedef struct {
   WebKitPolicyDecision *decision;
 } PendingNavigationDecision;
 
-LinuxWebView *create_linux_webview(WebviewAllLinuxPlugin *self);
+LinuxWebView *create_linux_webview(WebviewAllLinuxPlugin *self,
+                                  GError **error = nullptr,
+                                  gboolean incognito = FALSE,
+                                  WebKitWebView *related = nullptr,
+                                  const gchar* profile_name = nullptr);
 void destroy_linux_webview(gpointer data);
 void root_method_call_cb(FlMethodChannel *channel, FlMethodCall *method_call,
                          gpointer user_data);

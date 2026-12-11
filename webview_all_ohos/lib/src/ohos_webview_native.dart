@@ -156,11 +156,13 @@ class WebView extends OhosObject {
   /// any effect and should not be exposed publicly. More info here:
   /// https://github.com/flutter/flutter/issues/108106
   WebView({
+    this.incognito = false,
+    this.customSchemes = const [],
     this.onScrollChanged,
     @visibleForTesting super.binaryMessenger,
     @visibleForTesting super.instanceManager,
   }) : super.detached() {
-    api.createFromInstance(this);
+    _creation = api.createFromInstance(this);
   }
 
   /// Constructs a [WebView] without creating the associated native object.
@@ -169,10 +171,19 @@ class WebView extends OhosObject {
   /// create copies.
   @protected
   WebView.detached({
+    this.incognito = false,
+    this.customSchemes = const [],
     this.onScrollChanged,
     super.binaryMessenger,
     super.instanceManager,
-  }) : super.detached();
+  }) : super.detached() {
+    _creation = Future<void>.value();
+  }
+
+  final bool incognito;
+  final List<String> customSchemes;
+  late final Future<void> _creation;
+  Future<void> get creation => _creation;
 
   /// Host channel implementation for [WebView].
   @visibleForTesting
@@ -356,6 +367,21 @@ class WebView extends OhosObject {
     return api.evaluateJavascriptFromInstance(this, javascriptString);
   }
 
+  /// Replaces document-start scripts without executing them in the current page.
+  ///
+  /// Before attachment, the native view retains the snapshot for its first
+  /// document. Once attached, completion waits for the component to apply it.
+  Future<void> setDocumentStartScripts(
+    List<String> scripts, {
+    List<String> documentEndScripts = const [],
+  }) {
+    return api.setDocumentStartScriptsFromInstance(
+      this,
+      scripts,
+      documentEndScripts: documentEndScripts,
+    );
+  }
+
   /// Gets the title for the current page.
   ///
   /// Returns null if no page has been loaded.
@@ -463,6 +489,8 @@ class WebView extends OhosObject {
   @override
   WebView copy() {
     return WebView.detached(
+      incognito: incognito,
+      customSchemes: customSchemes,
       onScrollChanged: onScrollChanged,
       binaryMessenger: _api.binaryMessenger,
       instanceManager: _api.instanceManager,
@@ -636,6 +664,21 @@ class WebSettings extends OhosObject {
     return api.setMediaPlaybackRequiresUserGestureFromInstance(this, require);
   }
 
+  /// Controls whether ArkWeb draws the vertical scrollbar.
+  Future<void> setVerticalScrollBarEnabled(bool enabled) {
+    return api.setVerticalScrollBarEnabledFromInstance(this, enabled);
+  }
+
+  /// Controls whether ArkWeb draws the horizontal scrollbar.
+  Future<void> setHorizontalScrollBarEnabled(bool enabled) {
+    return api.setHorizontalScrollBarEnabledFromInstance(this, enabled);
+  }
+
+  /// Controls the native overscroll effect.
+  Future<void> setOverScrollEnabled(bool enabled) {
+    return api.setOverScrollEnabledFromInstance(this, enabled);
+  }
+
   /// Sets whether the WebView should support zooming using its on-screen zoom controls and gestures.
   ///
   /// The particular zoom mechanisms that should be used can be set with
@@ -740,6 +783,7 @@ class JavaScriptChannel extends OhosObject {
   JavaScriptChannel(
     this.channelName, {
     required this.postMessage,
+    this.postMessageWithSource,
     @visibleForTesting super.binaryMessenger,
     @visibleForTesting super.instanceManager,
   }) : super.detached() {
@@ -756,6 +800,7 @@ class JavaScriptChannel extends OhosObject {
   JavaScriptChannel.detached(
     this.channelName, {
     required this.postMessage,
+    this.postMessageWithSource,
     super.binaryMessenger,
     super.instanceManager,
   }) : super.detached();
@@ -770,11 +815,18 @@ class JavaScriptChannel extends OhosObject {
   /// Callback method when javaScript calls `postMessage` on the object instance passed.
   final void Function(String message) postMessage;
 
+  /// Receives the native calling frame's URL when available.
+  ///
+  /// When supplied, this callback is used instead of [postMessage]. The URL is
+  /// captured inside the native proxy call; it is not the view's current URL.
+  final void Function(String message, String? sourceUrl)? postMessageWithSource;
+
   @override
   JavaScriptChannel copy() {
     return JavaScriptChannel.detached(
       channelName,
       postMessage: postMessage,
+      postMessageWithSource: postMessageWithSource,
       binaryMessenger: _api.binaryMessenger,
       instanceManager: _api.instanceManager,
     );
@@ -1079,6 +1131,7 @@ class WebChromeClient extends OhosObject {
   /// Constructs a [WebChromeClient].
   WebChromeClient({
     this.onProgressChanged,
+    this.onReceivedTitle,
     this.onShowFileChooser,
     this.onPermissionRequest,
     this.onGeolocationPermissionsShowPrompt,
@@ -1104,6 +1157,7 @@ class WebChromeClient extends OhosObject {
   @protected
   WebChromeClient.detached({
     this.onProgressChanged,
+    this.onReceivedTitle,
     this.onShowFileChooser,
     this.onPermissionRequest,
     this.onGeolocationPermissionsShowPrompt,
@@ -1124,6 +1178,9 @@ class WebChromeClient extends OhosObject {
 
   /// Notify the host application that a file should be downloaded.
   final void Function(WebView webView, int progress)? onProgressChanged;
+
+  /// Reports the main document title, including later JavaScript changes.
+  final void Function(WebView webView, String title)? onReceivedTitle;
 
   /// Indicates the client should show a file chooser.
   ///
@@ -1309,6 +1366,7 @@ class WebChromeClient extends OhosObject {
   WebChromeClient copy() {
     return WebChromeClient.detached(
       onProgressChanged: onProgressChanged,
+      onReceivedTitle: onReceivedTitle,
       onShowFileChooser: onShowFileChooser,
       onPermissionRequest: onPermissionRequest,
       onGeolocationPermissionsShowPrompt: onGeolocationPermissionsShowPrompt,

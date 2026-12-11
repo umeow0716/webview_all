@@ -2,31 +2,40 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// The OHOS Flutter SDK exposes these platform view APIs, while upstream
-// Flutter does not.
-// ignore_for_file: cast_to_non_type, undefined_class, undefined_method
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+// Keep Flutter's built-in fullscreen route available on Flutter 3.35.
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart' show MaterialPageRoute;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:webview_platform_interface/webview_platform_interface.dart';
 
 import 'ohos_webview_proxy.dart';
+import 'ohos_webview_cookie_manager.dart';
+import 'ohos_webview_data_manager.dart';
+import 'ohos_website_data_store.dart';
 import 'ohos_webview_native.dart' as ohos_webview;
+import 'channels/browser_events.dart';
 import 'channels/api_implementations.dart';
+import 'channels/host_api.dart' show WebViewHostApi;
 import 'channels/constants.dart';
 import 'core/instance_manager.dart';
 import 'ohos_platform_views.dart';
 import 'core/weak_reference.dart';
 
+final Expando<int> _ohosNavigationPolicyEpoch = Expando<int>();
+
+void _invalidateOhosNavigationPolicy(LoadRequestCallback request) {
+  _ohosNavigationPolicyEpoch[request] =
+      (_ohosNavigationPolicyEpoch[request] ?? 0) + 1;
+}
+
 final Expando<Set<PageEventCallback>> _ohosControllerPageStartedCallbacks =
-    Expando<Set<PageEventCallback>>();
-final Expando<Set<PageEventCallback>> _ohosControllerPageFinishedCallbacks =
     Expando<Set<PageEventCallback>>();
 
 String _createOhosOpaqueIdentifier(String prefix) {
@@ -89,6 +98,9 @@ class OhosWebViewControllerCreationParams
     extends PlatformWebViewControllerCreationParams {
   /// Creates a new [OhosWebViewControllerCreationParams] instance.
   OhosWebViewControllerCreationParams({
+    super.sessionMode,
+    super.mediaPlaybackPolicy,
+    super.customSchemes,
     this.isAllowFullScreenRotate = false,
     this.domStorageEnabled = true,
     this.javaScriptCanOpenWindowsAutomatically = true,
@@ -105,7 +117,16 @@ class OhosWebViewControllerCreationParams
     @visibleForTesting this.ohosWebViewProxy = const OhosWebViewProxy(),
     @visibleForTesting ohos_webview.WebStorage? ohosWebStorage,
   }) : ohosWebStorage = ohosWebStorage ?? ohos_webview.WebStorage.instance,
-       super();
+       super() {
+    if (sessionMode == WebViewSessionMode.isolatedIncognito) {
+      debugPrint(
+        'webview_all_ohos: independent private sessions are not supported.',
+      );
+      throw UnsupportedError(
+        'ArkWeb shares one store between native private WebViews.',
+      );
+    }
+  }
 
   /// Creates a [OhosWebViewControllerCreationParams] instance based on [PlatformWebViewControllerCreationParams].
   factory OhosWebViewControllerCreationParams.fromPlatformWebViewControllerCreationParams(
@@ -130,6 +151,9 @@ class OhosWebViewControllerCreationParams
     @visibleForTesting ohos_webview.WebStorage? ohosWebStorage,
   }) {
     return OhosWebViewControllerCreationParams(
+      sessionMode: params.sessionMode,
+      mediaPlaybackPolicy: params.mediaPlaybackPolicy,
+      customSchemes: params.customSchemes,
       isAllowFullScreenRotate: isAllowFullScreenRotate,
       domStorageEnabled: domStorageEnabled,
       javaScriptCanOpenWindowsAutomatically:
@@ -223,7 +247,594 @@ class OhosWebViewPermissionResourceType extends WebViewPermissionResourceType {
 }
 
 /// Implementation of the [PlatformWebViewController] with the Ohos WebView API.
-class OhosWebViewController extends PlatformWebViewController {
+class OhosWebViewController extends PlatformWebViewController
+    with WebViewResourceControllerMixin, WebViewNetworkControllerMixin {
+  @override
+  Future<bool> clearNavigationHistory() => browserOperation(
+    'clearNavigationHistory',
+    false,
+    () => WebViewHostApi().clearNavigationHistory(_browserInstanceId),
+  );
+
+  @override
+  Future<WebViewNavigationState?> saveNavigationState() =>
+      browserOperation<WebViewNavigationState?>(
+        'saveNavigationState',
+        null,
+        () async {
+          if (_sessionClose != null) return null;
+          await _webView.creation;
+          final id = await WebViewHostApi().saveNavigationState(
+            _browserInstanceId,
+          );
+          return id == null
+              ? null
+              : WebViewNavigationState(
+                  platform: 'ohos',
+                  identifier: id,
+                  onDispose: () => WebViewHostApi().releaseNavigationState(id),
+                );
+        },
+      );
+
+  @override
+  Future<bool> restoreNavigationState(WebViewNavigationState state) =>
+      browserOperation('restoreNavigationState', false, () async {
+        if (_sessionClose != null || !acceptsNavigationState(state, 'ohos')) {
+          return false;
+        }
+        await _webView.creation;
+        _beginNavigation();
+        return WebViewHostApi().restoreNavigationState(
+          _browserInstanceId,
+          state.identifier,
+        );
+      });
+  void _observeBrowserEvents() {
+    final owner = WeakReference(this);
+    OhosBrowserEvents.observe(webViewIdentifier, this, (event) async {
+      final controller = owner.target;
+      if (controller == null || controller._sessionClose != null) return;
+      if (event['type'] == 'fullscreenChanged') {
+        if (event['active'] == true) {
+          await controller.notifyFullscreenEntered();
+        } else {
+          await controller.notifyFullscreenExited();
+        }
+      } else if (event['type'] == 'processFailed') {
+        controller._beginNavigation();
+        await controller.notifyProcessFailed(
+          WebViewProcessFailure(
+            kind: WebViewProcessFailureKind.rendererExited,
+            recovery: WebViewProcessRecovery.reload,
+            nativeCode: (event['nativeCode'] as num?)?.toInt(),
+            didCrash: event['didCrash'] as bool?,
+            description:
+                'The ArkWeb renderer process exited. Reload the page to recover.',
+          ),
+        );
+      }
+    });
+  }
+
+  @override
+  Future<void> setFullscreenDelegate(
+    WebViewFullscreenDelegate? delegate,
+  ) async {
+    if (_sessionClose != null) return;
+    await _webView.creation;
+    _observeBrowserEvents();
+    await updateFullscreenDelegate(delegate);
+    await WebViewHostApi().setFullscreenDelegateEnabled(
+      _browserInstanceId,
+      delegate != null,
+    );
+  }
+
+  @override
+  Future<bool> exitFullscreen() async {
+    try {
+      return await WebViewHostApi().exitFullscreen(_browserInstanceId);
+    } catch (error) {
+      debugPrint('webview_all_ohos: exiting fullscreen failed: $error');
+      return false;
+    }
+  }
+
+  @override
+  Future<void> setOnProcessFailed(
+    FutureOr<void> Function(WebViewProcessFailure)? callback,
+  ) async {
+    if (_sessionClose != null) return;
+    await _webView.creation;
+    _observeBrowserEvents();
+    updateProcessFailureCallback(callback);
+  }
+
+  late final LoadRequestCallback _navigationLoadRequest = loadRequest;
+
+  @override
+  Future<PlatformWebViewController?> createRelatedController() =>
+      browserOperation<PlatformWebViewController?>(
+        'createRelatedController',
+        null,
+        () async {
+          if (_sessionClose != null) return null;
+          final child = OhosWebViewController(params);
+          try {
+            await child.prepareSession();
+            return child;
+          } catch (_) {
+            await child.closeWebViewSession();
+            rethrow;
+          }
+        },
+      );
+
+  @override
+  Future<WebViewNetworkCapabilities> getNetworkCapabilities() async {
+    bool custom = params.customSchemes.isEmpty;
+    if (_sessionClose == null && !custom) {
+      await _webView.creation;
+      try {
+        custom =
+            await WebViewHostApi().invokeBrowserOperation(
+              _browserInstanceId,
+              'supportsCustomSchemes',
+              {'schemes': params.customSchemes},
+            ) ==
+            true;
+      } catch (_) {}
+    }
+    return WebViewNetworkCapabilities(
+      contentRules: true,
+      customSchemes: custom,
+      customSchemeFetch: custom,
+      customSchemeRequestBodies: true,
+      streamingResponses: true,
+      limitation:
+          'ArkWeb custom schemes must be declared before WebEngine initialization (up to 10 per process). Chunked or oversized request bodies are unavailable. HTTP(S) can be blocked statically; asynchronous Dart decisions cannot resume an already claimed native request.',
+    );
+  }
+
+  @override
+  Future<bool> configureContentRules(List<Map<String, Object?>> rules) async {
+    if (_sessionClose != null) return false;
+    await _webView.creation;
+    return await WebViewHostApi().invokeBrowserOperation(
+          _browserInstanceId,
+          'setContentRules',
+          {'rules': rules},
+        ) ==
+        true;
+  }
+
+  @override
+  Future<bool> configureNetworkBridge(
+    Map<String, Object?> configuration,
+  ) async {
+    if (_sessionClose != null || configuration['kind'] != 'schemes') {
+      return false;
+    }
+    await _webView.creation;
+    return await WebViewHostApi().invokeBrowserOperation(
+          _browserInstanceId,
+          'configureNetworkBridge',
+          configuration,
+        ) ==
+        true;
+  }
+
+  @override
+  Future<Uint8List?> takeScreenshot({
+    WebViewScreenshotOptions options = const WebViewScreenshotOptions(),
+  }) => captureScreenshot(options, () async {
+    if (_sessionClose != null) return null;
+    await _webView.creation;
+    return await WebViewHostApi().invokeBrowserOperation(
+          _browserInstanceId,
+          'takeScreenshot',
+          const {},
+        )
+        as Uint8List?;
+  });
+
+  @override
+  Future<Uint8List?> createPdf({WebViewPdfOptions? options}) =>
+      capturePageData('PDF export', () async {
+        if (_sessionClose != null) return null;
+        final layout = options ?? const WebViewPdfOptions();
+        if (!layout.isValid) {
+          throw ArgumentError('Invalid PDF paper size or margins.');
+        }
+        await _webView.creation;
+        return await WebViewHostApi().invokeBrowserOperation(
+              _browserInstanceId,
+              'createPdf',
+              {'options': layout.toMap()},
+            )
+            as Uint8List?;
+      });
+  @override
+  Future<Uint8List?> createArchive({required WebViewArchiveFormat format}) {
+    if (format != WebViewArchiveFormat.mhtml) {
+      return super.createArchive(format: format);
+    }
+    return capturePageData('Page archive', () async {
+      if (_sessionClose != null) return null;
+      await _webView.creation;
+      return await WebViewHostApi().invokeBrowserOperation(
+            _browserInstanceId,
+            'createArchive',
+            {},
+          )
+          as Uint8List?;
+    });
+  }
+
+  @override
+  Future<bool> setAudioMuted(bool muted) =>
+      browserOperation('setAudioMuted', false, () async {
+        if (_sessionClose != null) return false;
+        await _webView.creation;
+        return await WebViewHostApi().invokeBrowserOperation(
+              _browserInstanceId,
+              'setAudioMuted',
+              {'muted': muted},
+            ) ==
+            true;
+      });
+  @override
+  Future<bool> pauseMedia() => browserOperation('pauseMedia', false, () async {
+    if (_sessionClose != null) return false;
+    await _webView.creation;
+    return await WebViewHostApi().invokeBrowserOperation(
+          _browserInstanceId,
+          'pauseMedia',
+          {},
+        ) ==
+        true;
+  });
+
+  @override
+  Future<WebViewPrintJob?> printPage({String jobName = 'Web page'}) async {
+    if (_sessionClose != null) return null;
+    await _webView.creation;
+    return startNativePrint(
+      jobName,
+      (method, args) => WebViewHostApi().invokeBrowserOperation(
+        _browserInstanceId,
+        method,
+        args,
+      ),
+    );
+  }
+
+  @override
+  Future<WebViewBrowserCapabilities>
+  getBrowserCapabilities() async => const WebViewBrowserCapabilities(
+    fullscreenEvents: true,
+    processFailureEvents: true,
+    clearHistory: true,
+    navigationState: true,
+    viewportScreenshot: true,
+    screenshotRegion: true,
+    screenshotScale: true,
+    pdfExport: true,
+    pdfPageLayout: true,
+    archiveFormats: {WebViewArchiveFormat.mhtml},
+    audioMuting: true,
+    pauseMedia: true,
+    printing: true,
+    printJobState: true,
+    stopLoading: true,
+    mediaPlaybackPolicyAtCreation: true,
+    navigationHistory: true,
+    historyNavigation: true,
+    findText: true,
+    findMatchCount: true,
+    fileSelector: true,
+    mediaPlaybackRequiresUserGesture: true,
+    popupWindowPolicies: {
+      WebViewPopupWindowPolicy.platformDefault,
+      WebViewPopupWindowPolicy.deny,
+    },
+    limitation:
+        'ArkWeb text search is case-insensitive and wraps around. Opening popups in the current view is unavailable.',
+  );
+
+  int get _browserInstanceId => webViewIdentifier;
+
+  @override
+  Future<void> stopLoading() {
+    _invalidateOhosNavigationPolicy(_navigationLoadRequest);
+    return WebViewHostApi().stopLoading(_browserInstanceId);
+  }
+
+  @override
+  Future<WebViewNavigationHistory> getNavigationHistory() async =>
+      WebViewNavigationHistory.fromMap(
+        await WebViewHostApi().getNavigationHistory(_browserInstanceId),
+      );
+
+  @override
+  Future<bool> goToHistoryIndex(int index) =>
+      WebViewHostApi().goToHistoryIndex(_browserInstanceId, index);
+
+  @override
+  Future<WebViewFindResult?> findText(
+    String text, {
+    bool forward = true,
+    bool caseSensitive = false,
+    bool wrapAround = true,
+  }) async {
+    if (caseSensitive || !wrapAround) {
+      debugPrint(
+        'webview_all_ohos: native text search supports case-insensitive matching with wrapping only; the requested search was skipped.',
+      );
+      return null;
+    }
+    if (text.isEmpty) {
+      await clearFindMatches();
+      return const WebViewFindResult(matchFound: false, matchCount: 0);
+    }
+    return serializeTextSearch(() async {
+      final result = await WebViewHostApi().findText(
+        _browserInstanceId,
+        text,
+        forward,
+      );
+      return result == null ? null : WebViewFindResult.fromMap(result);
+    });
+  }
+
+  @override
+  Future<void> clearFindMatches() => serializeTextSearch(
+    () => WebViewHostApi().clearFindMatches(_browserInstanceId),
+  );
+
+  @override
+  Future<void> setPopupPolicy(WebViewPopupWindowPolicy policy) async {
+    if (policy == WebViewPopupWindowPolicy.sameView) {
+      debugPrint(
+        'webview_all_ohos: opening popups in the current view is unavailable; the current policy was retained.',
+      );
+      return;
+    }
+    await WebViewHostApi().setPopupWindowPolicy(
+      _browserInstanceId,
+      policy.index,
+    );
+  }
+
+  @override
+  Future<void> setFileSelector(WebViewFileSelector? selector) =>
+      setOnShowFileSelector(
+        selector == null
+            ? null
+            : (params) => invokeWebViewFileSelector(
+                selector,
+                WebViewFileSelectorParams(
+                  mode: WebViewFileSelectorMode.values[params.mode.index],
+                  acceptTypes: params.acceptTypes,
+                  isCaptureEnabled: params.isCaptureEnabled,
+                  filenameHint: params.filenameHint,
+                ),
+              ),
+      );
+
+  @override
+  String get resourceUrlScheme => 'https';
+
+  @override
+  Future<void> configureResourceBridge(
+    String channel,
+    String host,
+    bool enabled,
+  ) async {
+    if (_sessionClose != null) throw StateError('The OHOS WebView was closed.');
+    await const MethodChannel(
+      'com.abandoft.webview_all_ohos/host_api',
+    ).invokeMethod<void>('WebView.configureResources', <String, Object?>{
+      'instanceId': webViewIdentifier,
+      'channel': channel,
+      'host': host,
+      'enabled': enabled,
+      'requestTimeoutMillis': resourceDelegateTimeout.inMilliseconds,
+    });
+  }
+
+  @override
+  Future<void> prepareSession() => _webView.creation;
+
+  @override
+  PlatformWebViewCookieManager createSessionCookieManager() =>
+      OhosWebViewCookieManager(
+        const PlatformWebViewCookieManagerCreationParams(),
+        incognito: params.sessionMode == WebViewSessionMode.incognito,
+      );
+
+  @override
+  PlatformWebViewDataManager createSessionDataManager() =>
+      OhosWebViewDataManager(
+        const PlatformWebViewDataManagerCreationParams(),
+        sessionScoped: true,
+        incognito: params.sessionMode == WebViewSessionMode.incognito,
+      );
+
+  Future<void>? _sessionClose;
+  @override
+  Future<void> closeWebViewSession() => _sessionClose ??= _closeSession();
+
+  Future<void> _closeSession() async {
+    if (isFullscreenActive) {
+      await exitFullscreen();
+    }
+    disposeBrowserLifecycleCallbacks();
+    OhosBrowserEvents.remove(webViewIdentifier);
+    disposeJavaScriptHandlers();
+    final networkDisposal = disposeNetworkBridges();
+    if (networkDisposal != null) await networkDisposal;
+    final resourceDisposal = disposeResourceBridge();
+    if (resourceDisposal != null) await resourceDisposal;
+    await _handleDownloadCall(const MethodCall('disposed'));
+    await const MethodChannel(
+      'com.abandoft.webview_all_ohos/host_api',
+    ).invokeMethod<void>('WebView.closeSession', {
+      'instanceId': webViewIdentifier,
+    });
+    _downloadChannel?.setMethodCallHandler(null);
+    ohos_webview.OhosObject.dispose(_webView);
+  }
+
+  WebViewDownloadDelegate? _downloadDelegate;
+  MethodChannel? _downloadChannel;
+  bool _downloadViewDisposed = false;
+  int _downloadDelegateGeneration = 0;
+  final Map<String, WebViewDownloadDelegate> _downloadDelegates =
+      <String, WebViewDownloadDelegate>{};
+  final Set<String> _finishedDownloads = <String>{};
+  final Map<String, Completer<void>> _downloadDecisionCancels =
+      <String, Completer<void>>{};
+
+  @override
+  Future<void> setDownloadDelegate(WebViewDownloadDelegate? delegate) async {
+    if (_downloadViewDisposed) {
+      throw StateError('The OHOS WebView has been disposed.');
+    }
+    if (identical(delegate, _downloadDelegate)) {
+      return;
+    }
+    for (final cancel in _downloadDecisionCancels.values) {
+      if (!cancel.isCompleted) cancel.complete();
+    }
+    if (_downloadChannel == null) {
+      _downloadChannel = MethodChannel(
+        'com.abandoft.webview_all_ohos/download/$webViewIdentifier',
+      );
+      final weak = WeakReference<OhosWebViewController>(this);
+      _downloadChannel!.setMethodCallHandler((call) async {
+        final target = weak.target;
+        if (target == null) {
+          return const WebViewDownloadDecision.cancel().toMap();
+        }
+        return target._handleDownloadCall(call);
+      });
+    }
+    final previous = _downloadDelegate;
+    final generation = ++_downloadDelegateGeneration;
+    _downloadDelegate = delegate;
+    try {
+      await const MethodChannel(
+        'com.abandoft.webview_all_ohos/host_api',
+      ).invokeMethod<void>('WebView.setDownloadDelegate', <String, Object?>{
+        'instanceId': webViewIdentifier,
+        'enabled': delegate != null,
+      });
+    } catch (_) {
+      if (!_downloadViewDisposed && generation == _downloadDelegateGeneration) {
+        _downloadDelegate = previous;
+      }
+      rethrow;
+    }
+  }
+
+  Future<Object?> _handleDownloadCall(MethodCall call) async {
+    final event =
+        (call.arguments as Map<Object?, Object?>?) ?? <Object?, Object?>{};
+    final id = '${event['id'] ?? ''}';
+    switch (call.method) {
+      case 'request':
+        final delegate = _downloadDelegate;
+        if (delegate == null ||
+            _downloadViewDisposed ||
+            _finishedDownloads.contains(id)) {
+          return const WebViewDownloadDecision.cancel().toMap();
+        }
+        _downloadDelegates[id] = delegate;
+        final cancel = Completer<void>();
+        _downloadDecisionCancels[id] = cancel;
+        try {
+          final decision = await delegate.decide(
+            WebViewDownloadRequest(
+              id: id,
+              url: '${event['url'] ?? ''}',
+              suggestedFilename: event['suggestedFilename'] as String?,
+              mimeType: event['mimeType'] as String?,
+              contentLength: (event['totalBytes'] as num?)?.toInt(),
+              supportedActions: WebViewDownloadAction.values.toSet(),
+            ),
+            cancelled: cancel.future,
+          );
+          if (_downloadViewDisposed || !_downloadDelegates.containsKey(id)) {
+            return const WebViewDownloadDecision.cancel().toMap();
+          }
+          return decision.toMap();
+        } catch (error) {
+          if (cancel.isCompleted) {
+            return const WebViewDownloadDecision.cancel().toMap();
+          }
+          return <String, Object?>{
+            ...const WebViewDownloadDecision.cancel().toMap(),
+            'error': error.toString(),
+          };
+        } finally {
+          _downloadDecisionCancels.remove(id);
+        }
+      case 'progress':
+        _downloadDelegates[id]?.notifyProgress(
+          WebViewDownloadProgress(
+            id: id,
+            bytesReceived: (event['bytesReceived'] as num?)?.toInt() ?? 0,
+            totalBytes: (event['totalBytes'] as num?)?.toInt(),
+          ),
+        );
+        return null;
+      case 'result':
+        if (!_finishedDownloads.add(id)) return null;
+        if (_finishedDownloads.length > 256) {
+          _finishedDownloads.remove(_finishedDownloads.first);
+        }
+        final cancel = _downloadDecisionCancels.remove(id);
+        if (cancel != null && !cancel.isCompleted) cancel.complete();
+        final delegate = _downloadDelegates.remove(id) ?? _downloadDelegate;
+        delegate?.notifyResult(
+          WebViewDownloadResult(
+            id: id,
+            status: WebViewDownloadStatus.values.byName('${event['status']}'),
+            path: event['path'] as String?,
+            errorCode: event['errorCode'] as String?,
+            description: event['description'] as String?,
+          ),
+        );
+        return null;
+      case 'disposed':
+        _downloadViewDisposed = true;
+        _downloadDelegate = null;
+        for (final cancel in _downloadDecisionCancels.values) {
+          if (!cancel.isCompleted) cancel.complete();
+        }
+        _downloadDecisionCancels.clear();
+        final pending = Map<String, WebViewDownloadDelegate>.of(
+          _downloadDelegates,
+        );
+        _downloadDelegates.clear();
+        _finishedDownloads.clear();
+        for (final entry in pending.entries) {
+          entry.value.notifyResult(
+            WebViewDownloadResult(
+              id: entry.key,
+              status: WebViewDownloadStatus.cancelled,
+              description: 'The WebView was disposed.',
+            ),
+          );
+        }
+        _downloadChannel?.setMethodCallHandler(null);
+        return null;
+    }
+    throw MissingPluginException('Unknown download callback: ${call.method}');
+  }
+
   /// Creates a new [OhosWebViewController].
   OhosWebViewController(PlatformWebViewControllerCreationParams params)
     : super.implementation(
@@ -259,7 +870,11 @@ class OhosWebViewController extends PlatformWebViewController {
       _webView.settings.setAllowFileAccess(enabled);
     }
     _webView.settings.setMixedContentMode(creationParams.mixedContentMode.name);
-    if (creationParams.mediaPlaybackRequiresUserGesture
+    if ((creationParams.mediaPlaybackRequiresUserGesture ??
+            (creationParams.mediaPlaybackPolicy == null
+                ? null
+                : creationParams.mediaPlaybackPolicy ==
+                      WebViewMediaPlaybackPolicy.requireUserGesture))
         case final bool require) {
       _webView.settings.setMediaPlaybackRequiresUserGesture(require);
     }
@@ -279,6 +894,8 @@ class OhosWebViewController extends PlatformWebViewController {
   /// The native [ohos_webview.WebView] being controlled.
   late final ohos_webview.WebView _webView = _ohosWebViewParams.ohosWebViewProxy
       .createOhosWebView(
+        customSchemes: params.customSchemes,
+        incognito: params.sessionMode == WebViewSessionMode.incognito,
         onScrollChanged: withWeakReferenceTo(this, (
           WeakReference<OhosWebViewController> weakReference,
         ) {
@@ -294,6 +911,13 @@ class OhosWebViewController extends PlatformWebViewController {
 
   late final ohos_webview.WebChromeClient
   _webChromeClient = _ohosWebViewParams.ohosWebViewProxy.createOhosWebChromeClient(
+    onReceivedTitle: withWeakReferenceTo(this, (weakThis) {
+      return (ohos_webview.WebView webView, String title) {
+        final target = weakThis.target;
+        if (target == null || target._downloadViewDisposed) return;
+        target._currentNavigationDelegate?._onTitleChange?.call(title);
+      };
+    }),
     onProgressChanged: withWeakReferenceTo(this, (
       WeakReference<OhosWebViewController> weakReference,
     ) {
@@ -572,11 +1196,23 @@ class OhosWebViewController extends PlatformWebViewController {
   void Function(ScrollPositionChange scrollPositionChange)?
   _onScrollPositionChangedCallback;
 
-  bool _verticalScrollBarEnabled = true;
-  bool _horizontalScrollBarEnabled = true;
-  WebViewOverScrollMode _overScrollMode = WebViewOverScrollMode.always;
   int _nextAsyncJavaScriptInvocationIdentifier = 0;
+  final Map<String, WebViewUserScript> _documentStartScripts = {};
+  Future<void> _userScriptUpdates = Future<void>.value();
   int _navigationGeneration = 0;
+  final Set<Completer<void>> _pendingAsyncJavaScript = <Completer<void>>{};
+
+  void _beginNavigation() {
+    _invalidateOhosNavigationPolicy(_navigationLoadRequest);
+    prepareJavaScriptForNavigation();
+    _navigationGeneration += 1;
+    final List<Completer<void>> pending = _pendingAsyncJavaScript.toList();
+    _pendingAsyncJavaScript.clear();
+    for (final Completer<void> invocation in pending) {
+      invocation.complete();
+    }
+  }
+
   late final PageEventCallback _controllerPageStartedCallback =
       withWeakReferenceTo(this, (
         WeakReference<OhosWebViewController> weakReference,
@@ -584,27 +1220,11 @@ class OhosWebViewController extends PlatformWebViewController {
         return (_) {
           final OhosWebViewController? controller = weakReference.target;
           if (controller != null) {
-            controller._navigationGeneration += 1;
+            controller._beginNavigation();
+            controller.cancelJavaScriptHandlerCalls();
           }
         };
       });
-  late final PageEventCallback _controllerPageFinishedCallback =
-      withWeakReferenceTo(this, (
-        WeakReference<OhosWebViewController> weakReference,
-      ) {
-        return (_) {
-          final OhosWebViewController? controller = weakReference.target;
-          if (controller != null) {
-            _runOhosAsyncCallbackSafely(
-              'viewport style update',
-              controller._applyViewportStyle,
-            );
-          }
-        };
-      });
-
-  static const String _viewportStyleElementId =
-      '__webview_all_ohos_viewport_style';
 
   /// Whether to enable the platform's webview content debugging tools.
   ///
@@ -634,7 +1254,7 @@ class OhosWebViewController extends PlatformWebViewController {
     // channel calls ordered also ensures that a settings failure is surfaced
     // instead of racing an apparently successful load.
     await _webView.settings.setAllowFileAccess(true);
-    _navigationGeneration += 1;
+    _beginNavigation();
     await _webView.loadUrl(url, <String, String>{});
   }
 
@@ -658,13 +1278,13 @@ class OhosWebViewController extends PlatformWebViewController {
     }
     await _webView.settings.setAllowFileAccess(true);
     final String url = 'resources/rawfile/$assetFilePath';
-    _navigationGeneration += 1;
+    _beginNavigation();
     return _webView.loadUrl(url, <String, String>{});
   }
 
   @override
   Future<void> loadHtmlString(String html, {String? baseUrl}) {
-    _navigationGeneration += 1;
+    _beginNavigation();
     return _webView.loadDataWithBaseUrl(
       baseUrl: baseUrl,
       data: html,
@@ -681,7 +1301,7 @@ class OhosWebViewController extends PlatformWebViewController {
 
     switch (params.method) {
       case LoadRequestMethod.get:
-        _navigationGeneration += 1;
+        _beginNavigation();
         return _webView.loadUrl(params.uri.toString(), params.headers);
       case LoadRequestMethod.post:
         if (params.headers.isNotEmpty) {
@@ -690,7 +1310,7 @@ class OhosWebViewController extends PlatformWebViewController {
             'the OHOS ArkWeb postUrl API.',
           );
         }
-        _navigationGeneration += 1;
+        _beginNavigation();
         return _webView.postUrl(
           params.uri.toString(),
           params.body ?? Uint8List(0),
@@ -709,53 +1329,58 @@ class OhosWebViewController extends PlatformWebViewController {
 
   @override
   Future<void> goBack() {
-    _navigationGeneration += 1;
+    _beginNavigation();
     return _webView.goBack();
   }
 
   @override
   Future<void> goForward() {
-    _navigationGeneration += 1;
+    _beginNavigation();
     return _webView.goForward();
   }
 
   @override
   Future<void> reload() {
-    _navigationGeneration += 1;
+    _beginNavigation();
     return _webView.reload();
   }
 
   @override
-  Future<void> clearCache() => _webView.clearCache(true);
+  Future<void> clearCache() async {
+    if (params.sessionMode != WebViewSessionMode.shared) {
+      debugPrint(
+        'webview_all_ohos: ArkWeb only exposes global cache clearing. Clearing an incognito cache was skipped to preserve ordinary WebView data.',
+      );
+      return;
+    }
+    await _webView.clearCache(true);
+  }
 
   @override
   Future<void> clearLocalStorage() =>
-      _ohosWebViewParams.ohosWebStorage.deleteAllData();
+      params.sessionMode == WebViewSessionMode.shared
+      ? _ohosWebViewParams.ohosWebStorage.deleteAllData()
+      : OhosWebsiteDataStore().clearPrivateStorage();
 
   @override
   Future<void> setPlatformNavigationDelegate(
     covariant OhosNavigationDelegate handler,
   ) async {
+    _invalidateOhosNavigationPolicy(_navigationLoadRequest);
     final OhosNavigationDelegate? previousDelegate = _currentNavigationDelegate;
     if (previousDelegate != null) {
       _ohosControllerPageStartedCallbacks[previousDelegate]?.remove(
         _controllerPageStartedCallback,
       );
-      _ohosControllerPageFinishedCallbacks[previousDelegate]?.remove(
-        _controllerPageFinishedCallback,
-      );
     }
     _currentNavigationDelegate = handler;
     (_ohosControllerPageStartedCallbacks[handler] ??= <PageEventCallback>{})
         .add(_controllerPageStartedCallback);
-    (_ohosControllerPageFinishedCallbacks[handler] ??= <PageEventCallback>{})
-        .add(_controllerPageFinishedCallback);
     await Future.wait(<Future<void>>[
-      handler.setOnLoadRequest(loadRequest),
+      handler.setOnLoadRequest(_navigationLoadRequest),
       _webView.setWebViewClient(handler.ohosWebViewClient),
       _webView.setDownloadListener(handler.ohosDownloadListener),
     ]);
-    await _applyViewportStyle();
   }
 
   @override
@@ -788,7 +1413,22 @@ class OhosWebViewController extends PlatformWebViewController {
 
   @override
   Future<Object?> callAsyncJavaScript(JavaScriptInvocationParams params) async {
+    if (!params.world.isPage) return invokeAsyncJavaScriptInWorld(params);
     final int generation = _navigationGeneration;
+    final Completer<void> navigation = Completer<void>();
+    _pendingAsyncJavaScript.add(navigation);
+    final Future<void> navigationChanged = navigation.future;
+    const JavaScriptExecutionException navigationError =
+        JavaScriptExecutionException(
+          name: 'NavigationError',
+          message: 'The page navigated before JavaScript completed.',
+        );
+    void checkNavigation() {
+      if (generation != _navigationGeneration) {
+        throw navigationError;
+      }
+    }
+
     final Stopwatch stopwatch = Stopwatch()..start();
     final String identifier = _createOhosOpaqueIdentifier(
       'webview_all_${++_nextAsyncJavaScriptInvocationIdentifier}',
@@ -800,6 +1440,7 @@ class OhosWebViewController extends PlatformWebViewController {
         .join(',');
     Duration remainingTime() => params.timeout - stopwatch.elapsed;
     Future<String?> evaluateWithinDeadline(String javaScript) {
+      checkNavigation();
       final Duration remaining = remainingTime();
       if (remaining <= Duration.zero) {
         return Future<String?>.error(
@@ -809,15 +1450,16 @@ class OhosWebViewController extends PlatformWebViewController {
           ),
         );
       }
-      return _webView
-          .evaluateJavascript(javaScript)
-          .timeout(
-            remaining,
-            onTimeout: () => throw TimeoutException(
-              'The asynchronous JavaScript invocation timed out.',
-              params.timeout,
-            ),
-          );
+      return Future.any<String?>(<Future<String?>>[
+        _webView.evaluateJavascript(javaScript),
+        navigationChanged.then<String?>((_) => throw navigationError),
+      ]).timeout(
+        remaining,
+        onTimeout: () => throw TimeoutException(
+          'The asynchronous JavaScript invocation timed out.',
+          params.timeout,
+        ),
+      );
     }
 
     try {
@@ -849,7 +1491,7 @@ class OhosWebViewController extends PlatformWebViewController {
           slot.result = result;
         };
         setTimeout(release, $timeoutMilliseconds);
-        const args = ${jsonEncode(params.arguments)};
+        const args = JSON.parse(${jsonEncode(jsonEncode(params.arguments))});
         const postError = (error) => {
           settle({
             state: 'rejected',
@@ -873,14 +1515,10 @@ ${params.functionBody}
         }, postError);
       })();
     ''');
+      checkNavigation();
 
       while (stopwatch.elapsed < params.timeout) {
-        if (generation != _navigationGeneration) {
-          throw const JavaScriptExecutionException(
-            name: 'NavigationError',
-            message: 'The page navigated before JavaScript completed.',
-          );
-        }
+        checkNavigation();
         final String? rawResult = await evaluateWithinDeadline('''
           (()=>{
             const values = window.__webviewAllAsyncResults;
@@ -889,6 +1527,7 @@ ${params.functionBody}
             return value ? JSON.stringify(value) : null;
           })();
         ''');
+        checkNavigation();
         final Map<String, dynamic>? result = _decodeAsyncJavaScriptPollResult(
           rawResult,
         );
@@ -910,25 +1549,49 @@ ${params.functionBody}
           break;
         }
         const Duration pollingInterval = Duration(milliseconds: 20);
-        await Future<void>.delayed(
-          delayRemaining.compareTo(pollingInterval) < 0
-              ? delayRemaining
-              : pollingInterval,
-        );
+        await Future.any<void>(<Future<void>>[
+          Future<void>.delayed(
+            delayRemaining.compareTo(pollingInterval) < 0
+                ? delayRemaining
+                : pollingInterval,
+          ),
+          navigationChanged,
+        ]);
       }
       throw TimeoutException(
         'The asynchronous JavaScript invocation timed out.',
         params.timeout,
       );
     } finally {
+      _pendingAsyncJavaScript.remove(navigation);
+      if (!navigation.isCompleted) {
+        // Release cancellation listeners retained by completed poll races.
+        navigation.complete();
+      }
       if (generation == _navigationGeneration &&
           remainingTime() > Duration.zero) {
         try {
-          await evaluateWithinDeadline('''
+          final Duration remaining = remainingTime();
+          const Duration maximumCleanupTime = Duration(milliseconds: 100);
+          // Page-side expiry also releases the slot. Cleanup must never hold
+          // an already available result behind an unresponsive native call.
+          unawaited(
+            _webView
+                .evaluateJavascript('''
             if (window.__webviewAllAsyncResults) {
               delete window.__webviewAllAsyncResults[$encodedIdentifier];
             }
-          ''');
+          ''')
+                .timeout(
+                  remaining < maximumCleanupTime
+                      ? remaining
+                      : maximumCleanupTime,
+                )
+                .then<void>(
+                  (_) {},
+                  onError: (Object error, StackTrace stackTrace) {},
+                ),
+          );
         } catch (_) {
           // Navigation can replace the document before cleanup completes.
         }
@@ -954,11 +1617,84 @@ ${params.functionBody}
   @override
   Future<bool> isUserScriptInjectionSupported(
     WebViewUserScriptInjectionTime injectionTime,
-  ) async {
-    // The current ArkWeb bridge does not expose deterministic document-start
-    // injection, so advertising it would create a race with page scripts.
-    return false;
+  ) async => true;
+
+  Future<T> _updateUserScripts<T>(Future<T> Function() update) {
+    final Future<T> result = _userScriptUpdates.then((_) => update());
+    // A failed native update must not prevent subsequent changes.
+    _userScriptUpdates = result.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stackTrace) {},
+    );
+    return result;
   }
+
+  @override
+  Future<WebViewJavaScriptCapabilities> getJavaScriptCapabilities({
+    WebViewJavaScriptWorld world = WebViewJavaScriptWorld.page,
+  }) async => const WebViewJavaScriptCapabilities(
+    supportsPromiseHandlers: true,
+    userScriptInjectionTimes: {
+      WebViewUserScriptInjectionTime.documentStart,
+      WebViewUserScriptInjectionTime.documentEnd,
+    },
+    limitation:
+        'OHOS supports main-document handlers, but cannot verify security origins or frames and does not expose isolated JavaScript worlds.',
+  );
+
+  Future<void> _applyUserScripts(Map<String, WebViewUserScript> scripts) {
+    List<String> sources(WebViewUserScriptInjectionTime time) => scripts.entries
+        .where((entry) => entry.value.injectionTime == time)
+        .map(
+          (entry) =>
+              '// ${entry.key}\n${buildUserScriptSource(entry.value, platformHandlesMainFrameOnly: false)}',
+        )
+        .toList();
+    return _webView.setDocumentStartScripts(
+      sources(WebViewUserScriptInjectionTime.documentStart),
+      documentEndScripts: sources(WebViewUserScriptInjectionTime.documentEnd),
+    );
+  }
+
+  @override
+  Future<String> addUserScript(WebViewUserScript userScript) {
+    if (!userScript.world.isPage) {
+      throw UnsupportedError(
+        'Isolated user scripts are unavailable on this platform. Use tryAddUserScript to skip unsupported scripts with a warning.',
+      );
+    }
+
+    final identifier = _createOhosOpaqueIdentifier('webview_all_script');
+    return _updateUserScripts(() async {
+      final updated = {..._documentStartScripts, identifier: userScript};
+      await _applyUserScripts(updated);
+      _documentStartScripts.addAll(updated);
+      return identifier;
+    });
+  }
+
+  @override
+  Future<void> removeUserScript(String identifier) =>
+      _updateUserScripts(() async {
+        if (!_documentStartScripts.containsKey(identifier)) return;
+        final updated = Map<String, WebViewUserScript>.of(_documentStartScripts)
+          ..remove(identifier);
+        await _applyUserScripts(updated);
+        _documentStartScripts
+          ..clear()
+          ..addAll(updated);
+      });
+
+  @override
+  Future<void> removeAllUserScripts() => _updateUserScripts(() async {
+    final updated = Map<String, WebViewUserScript>.of(_documentStartScripts)
+      ..removeWhere((identifier, _) => !isJavaScriptBridgeScript(identifier));
+    if (updated.length == _documentStartScripts.length) return;
+    await _applyUserScripts(updated);
+    _documentStartScripts
+      ..clear()
+      ..addAll(updated);
+  });
 
   @override
   Future<void> addJavaScriptChannel(
@@ -1015,23 +1751,13 @@ ${params.functionBody}
   Future<void> scrollBy(int x, int y) => _webView.scrollBy(x, y);
 
   @override
-  Future<void> setVerticalScrollBarEnabled(bool enabled) async {
-    if (_verticalScrollBarEnabled == enabled) {
-      return;
-    }
-
-    _verticalScrollBarEnabled = enabled;
-    await _applyViewportStyle();
+  Future<void> setVerticalScrollBarEnabled(bool enabled) {
+    return _webView.settings.setVerticalScrollBarEnabled(enabled);
   }
 
   @override
-  Future<void> setHorizontalScrollBarEnabled(bool enabled) async {
-    if (_horizontalScrollBarEnabled == enabled) {
-      return;
-    }
-
-    _horizontalScrollBarEnabled = enabled;
-    await _applyViewportStyle();
+  Future<void> setHorizontalScrollBarEnabled(bool enabled) {
+    return _webView.settings.setHorizontalScrollBarEnabled(enabled);
   }
 
   @override
@@ -1126,6 +1852,7 @@ ${params.functionBody}
   }
 
   /// Sets the restrictions that apply on automatic media playback.
+  @override
   Future<void> setMediaPlaybackRequiresUserGesture(bool require) {
     return _webView.settings.setMediaPlaybackRequiresUserGesture(require);
   }
@@ -1229,61 +1956,16 @@ ${params.functionBody}
   Future<String?> getUserAgent() => _webView.settings.getUserAgentString();
 
   @override
-  Future<void> setOverScrollMode(WebViewOverScrollMode mode) async {
-    if (_overScrollMode == mode) {
-      return;
-    }
-
-    _overScrollMode = mode;
-    await _applyViewportStyle();
-  }
-
-  Future<void> _applyViewportStyle() async {
-    final StringBuffer css = StringBuffer();
-    if (!_verticalScrollBarEnabled) {
-      css.writeln('*::-webkit-scrollbar:vertical { width: 0 !important; }');
-    }
-    if (!_horizontalScrollBarEnabled) {
-      css.writeln('*::-webkit-scrollbar:horizontal { height: 0 !important; }');
-    }
-
-    final String? overScrollBehavior = switch (_overScrollMode) {
-      WebViewOverScrollMode.always => null,
-      WebViewOverScrollMode.ifContentScrolls => 'contain',
-      WebViewOverScrollMode.never => 'none',
-    };
-    if (overScrollBehavior != null) {
-      css.writeln(
-        'html, body { overscroll-behavior: $overScrollBehavior !important; }',
+  Future<void> setOverScrollMode(WebViewOverScrollMode mode) {
+    if (mode == WebViewOverScrollMode.ifContentScrolls) {
+      debugPrint(
+        'webview_all_ohos: ArkWeb does not support ifContentScrolls. '
+        'Overscroll is disabled for this WebView.',
       );
     }
-
-    final String script =
-        '''
-      (function() {
-        var styleId = ${jsonEncode(_viewportStyleElementId)};
-        var css = ${jsonEncode(css.toString())};
-        var style = document.getElementById(styleId);
-        if (!css) {
-          if (style && style.parentNode) {
-            style.parentNode.removeChild(style);
-          }
-          return;
-        }
-        if (!style) {
-          style = document.createElement('style');
-          style.id = styleId;
-          (document.head || document.documentElement).appendChild(style);
-        }
-        style.textContent = css;
-      })();
-    ''';
-
-    try {
-      await _webView.evaluateJavascript(script);
-    } catch (_) {
-      // The document can be unavailable before the first page load.
-    }
+    return _webView.settings.setOverScrollEnabled(
+      mode == WebViewOverScrollMode.always,
+    );
   }
 
   @override
@@ -1487,18 +2169,33 @@ class OhosJavaScriptChannelParams extends JavaScriptChannelParams {
     required super.onMessageReceived,
     @visibleForTesting OhosWebViewProxy webViewProxy = const OhosWebViewProxy(),
   }) : assert(name.isNotEmpty),
-       _javaScriptChannel = webViewProxy.createJavaScriptChannel(
+       _javaScriptChannel = _createJavaScriptChannel(
          name,
-         postMessage: withWeakReferenceTo(onMessageReceived, (
-           WeakReference<void Function(JavaScriptMessage)> weakReference,
-         ) {
-           return (String message) {
-             if (weakReference.target != null) {
-               weakReference.target!(JavaScriptMessage(message: message));
-             }
-           };
-         }),
+         onMessageReceived,
+         webViewProxy,
        );
+
+  static ohos_webview.JavaScriptChannel _createJavaScriptChannel(
+    String name,
+    void Function(JavaScriptMessage) onMessageReceived,
+    OhosWebViewProxy webViewProxy,
+  ) {
+    final void Function(String, [String?]) callback = withWeakReferenceTo(
+      onMessageReceived,
+      (WeakReference<void Function(JavaScriptMessage)> weakReference) {
+        return (String message, [String? sourceUrl]) {
+          weakReference.target?.call(
+            JavaScriptMessage(message: message, sourceUrl: sourceUrl),
+          );
+        };
+      },
+    );
+    return webViewProxy.createJavaScriptChannel(
+      name,
+      postMessage: callback,
+      postMessageWithSource: callback,
+    );
+  }
 
   /// Constructs a [OhosJavaScriptChannelParams] using a
   /// [JavaScriptChannelParams].
@@ -1630,51 +2327,34 @@ class OhosWebViewWidget extends PlatformWebViewWidget {
       viewType: ohosWebViewPlatformViewType,
       surfaceFactory:
           (BuildContext context, PlatformViewController controller) {
+            // These platform view APIs are specific to the OHOS Flutter SDK.
+            // ignore: undefined_method
             return OhosViewSurface(
+              // ignore: cast_to_non_type
               controller: controller as OhosViewController,
               gestureRecognizers: _ohosParams.gestureRecognizers,
               hitTestBehavior: PlatformViewHitTestBehavior.opaque,
             );
           },
       onCreatePlatformView: (PlatformViewCreationParams params) {
-        return _initOhosView(
-            params,
-            displayWithHybridComposition:
-                _ohosParams.displayWithHybridComposition,
+        final platformViews = _ohosParams.platformViewsServiceProxy;
+        final createView = _ohosParams.displayWithHybridComposition
+            ? platformViews.initExpensiveOhosView
+            : platformViews.initSurfaceOhosView;
+        return createView(
+            id: params.id,
+            viewType: ohosWebViewPlatformViewType,
+            layoutDirection: _ohosParams.layoutDirection,
+            creationParams: _ohosParams.instanceManager.getIdentifier(
+              (_ohosParams.controller as OhosWebViewController)._webView,
+            ),
+            creationParamsCodec: const StandardMessageCodec(),
+            onFocus: () => params.onFocusChanged(true),
           )
           ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
           ..create();
       },
     );
-  }
-
-  OhosViewController _initOhosView(
-    PlatformViewCreationParams params, {
-    required bool displayWithHybridComposition,
-  }) {
-    if (displayWithHybridComposition) {
-      return _ohosParams.platformViewsServiceProxy.initExpensiveOhosView(
-        id: params.id,
-        viewType: ohosWebViewPlatformViewType,
-        layoutDirection: _ohosParams.layoutDirection,
-        creationParams: _ohosParams.instanceManager.getIdentifier(
-          (_ohosParams.controller as OhosWebViewController)._webView,
-        ),
-        creationParamsCodec: const StandardMessageCodec(),
-        onFocus: () => params.onFocusChanged(true),
-      );
-    } else {
-      return _ohosParams.platformViewsServiceProxy.initSurfaceOhosView(
-        id: params.id,
-        viewType: ohosWebViewPlatformViewType,
-        layoutDirection: _ohosParams.layoutDirection,
-        creationParams: _ohosParams.instanceManager.getIdentifier(
-          (_ohosParams.controller as OhosWebViewController)._webView,
-        ),
-        creationParamsCodec: const StandardMessageCodec(),
-        onFocus: () => params.onFocusChanged(true),
-      );
-    }
   }
 
   // Attempt to handle custom views with a default implementation if it has not
@@ -1756,6 +2436,8 @@ class OhosCustomViewWidget extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // OhosView is provided by the OHOS Flutter SDK.
+    // ignore: undefined_method
     return OhosView(
       key:
           _ohosParams.key ??
@@ -1896,22 +2578,13 @@ class OhosNavigationDelegate extends PlatformNavigationDelegate {
         .ohosWebViewProxy
         .createOhosWebViewClient(
           onPageFinished: (ohos_webview.WebView webView, String url) {
-            final OhosNavigationDelegate? target = weakThis.target;
-            final PageEventCallback? callback = target?._onPageFinished;
-            if (callback != null) {
-              callback(url);
-            }
-            if (target != null) {
-              for (final PageEventCallback controllerCallback
-                  in List<PageEventCallback>.of(
-                    _ohosControllerPageFinishedCallbacks[target] ??
-                        const <PageEventCallback>{},
-                  )) {
-                controllerCallback(url);
-              }
-            }
+            weakThis.target?._onPageFinished?.call(url);
           },
           onPageStarted: (ohos_webview.WebView webView, String url) {
+            final loadRequest = weakThis.target?._onLoadRequest;
+            if (loadRequest != null) {
+              _invalidateOhosNavigationPolicy(loadRequest);
+            }
             final OhosNavigationDelegate? target = weakThis.target;
             if (target != null) {
               for (final PageEventCallback controllerCallback
@@ -2190,6 +2863,7 @@ class OhosNavigationDelegate extends PlatformNavigationDelegate {
   NavigationRequestCallback? _onNavigationRequest;
   LoadRequestCallback? _onLoadRequest;
   UrlChangeCallback? _onUrlChange;
+  TitleChangeCallback? _onTitleChange;
   HttpAuthRequestCallback? _onHttpAuthRequest;
   SslAuthErrorCallback? _onSslAuthError;
 
@@ -2205,6 +2879,12 @@ class OhosNavigationDelegate extends PlatformNavigationDelegate {
       return;
     }
 
+    final policyEpoch =
+        (_ohosNavigationPolicyEpoch[onLoadRequest] ?? 0) +
+        (isForMainFrame ? 1 : 0);
+    if (isForMainFrame) {
+      _ohosNavigationPolicyEpoch[onLoadRequest] = policyEpoch;
+    }
     FutureOr<NavigationDecision> returnValue;
     try {
       returnValue = onNavigationRequest(
@@ -2216,6 +2896,9 @@ class OhosNavigationDelegate extends PlatformNavigationDelegate {
     }
 
     void handleDecision(NavigationDecision decision) {
+      if (policyEpoch != (_ohosNavigationPolicyEpoch[onLoadRequest] ?? 0)) {
+        return;
+      }
       if (decision == NavigationDecision.navigate && isForMainFrame) {
         _runOhosAsyncCallbackSafely(
           'approved navigation load',
@@ -2280,6 +2963,11 @@ class OhosNavigationDelegate extends PlatformNavigationDelegate {
     WebResourceErrorCallback onWebResourceError,
   ) async {
     _onWebResourceError = onWebResourceError;
+  }
+
+  @override
+  Future<void> setOnTitleChange(TitleChangeCallback onTitleChange) async {
+    _onTitleChange = onTitleChange;
   }
 
   @override

@@ -1,7 +1,12 @@
 import { InstanceManager } from './InstanceManager';
 import { WebViewPlatformView } from './WebViewPlatformView';
+import { WebViewSettingsSnapshot } from './WebViewSettingsSnapshot';
 
 export interface WebSettings {
+  getSnapshot(): WebViewSettingsSnapshot;
+  onSettingsChanged(callback?: (snapshot: WebViewSettingsSnapshot) => void): void;
+  markApplied(revision: number): void;
+  waitUntilApplied(): Promise<void>;
   setDomStorageEnabled(flag: boolean): void;
   getDomStorageEnabled(): boolean;
   setJavaScriptCanOpenWindowsAutomatically(flag: boolean): void;
@@ -12,9 +17,12 @@ export interface WebSettings {
   getBackgroundColor(): string;
   setJavaScriptEnabled(flag: boolean): void;
   getJavaScriptEnabled(): boolean;
-  setUserAgentString(userAgentString: string): void;
+  setUserAgentString(userAgentString: string | null): Promise<void>;
   setMediaPlaybackRequiresUserGesture(require: boolean): void;
   getMediaPlaybackRequiresUserGesture(): boolean;
+  setVerticalScrollBarEnabled(enabled: boolean): void;
+  setHorizontalScrollBarEnabled(enabled: boolean): void;
+  setOverScrollEnabled(enabled: boolean): void;
   setSupportZoom(support: boolean): void;
   getSupportZoom(): boolean;
   setLoadWithOverviewMode(overview: boolean): void;
@@ -31,7 +39,7 @@ export interface WebSettings {
   setTextZoom(textZoom: number): void;
   getTextZoom(): number;
   getUserAgentString(): Promise<string>;
-  onTextZoomChanged(callback: (ratio: number) => void): void;
+  onTextZoomChanged(callback?: (ratio: number) => void): void;
   setAllowFullScreenRotate(enabled: boolean): void;
   getAllowFullScreenRotate(): boolean;
 }
@@ -72,16 +80,31 @@ export class WebSettingsHostApiImpl {
     this.settings(instanceId).setBackgroundColor(color);
   }
 
-  setJavaScriptEnabled(instanceId: number, flag: boolean): void {
-    this.settings(instanceId).setJavaScriptEnabled(flag);
+  setJavaScriptEnabled(instanceId: number, flag: boolean): Promise<void> {
+    const settings = this.settings(instanceId);
+    settings.setJavaScriptEnabled(flag);
+    // A script sent immediately after the reply must see the new setting.
+    return settings.waitUntilApplied();
   }
 
-  setUserAgentString(instanceId: number, userAgentString: string): void {
-    this.settings(instanceId).setUserAgentString(userAgentString);
+  setUserAgentString(instanceId: number, userAgentString: string | null): Promise<void> {
+    return this.settings(instanceId).setUserAgentString(userAgentString);
   }
 
   setMediaPlaybackRequiresUserGesture(instanceId: number, require: boolean): void {
     this.settings(instanceId).setMediaPlaybackRequiresUserGesture(require);
+  }
+
+  setVerticalScrollBarEnabled(instanceId: number, enabled: boolean): void {
+    this.settings(instanceId).setVerticalScrollBarEnabled(enabled);
+  }
+
+  setHorizontalScrollBarEnabled(instanceId: number, enabled: boolean): void {
+    this.settings(instanceId).setHorizontalScrollBarEnabled(enabled);
+  }
+
+  setOverScrollEnabled(instanceId: number, enabled: boolean): void {
+    this.settings(instanceId).setOverScrollEnabled(enabled);
   }
 
   setSupportZoom(instanceId: number, support: boolean): void {

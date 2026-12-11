@@ -8,6 +8,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -17,6 +18,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:webview_all/webview_all.dart';
 import 'package:webview_all_android/webview_all_android.dart';
+import 'package:webview_all_android/src/android_webkit.g.dart' as android_types;
 import 'package:webview_all_linux/webview_all_linux.dart';
 import 'package:webview_all_wkwebview/webview_all_wkwebview.dart';
 import 'package:webview_all_windows/webview_all_windows.dart';
@@ -36,15 +38,63 @@ Future<void> main() async {
     0,
   );
   unawaited(
-    server.forEach((HttpRequest request) {
+    server.forEach((HttpRequest request) async {
       if (request.uri.path == '/hello.txt') {
         request.response.writeln('Hello, world.');
       } else if (request.uri.path == '/secondary.txt') {
         request.response.writeln('How are you today?');
       } else if (request.uri.path == '/headers') {
         request.response.writeln('${request.headers}');
+      } else if (request.uri.path == '/empty-post') {
+        final int length = await request.fold<int>(
+          0,
+          (length, bytes) => length + bytes.length,
+        );
+        request.response.writeln('${request.method} $length');
       } else if (request.uri.path == '/favicon.ico') {
         request.response.statusCode = HttpStatus.notFound;
+      } else if (request.uri.path == '/channel-sender/first.html' ||
+          request.uri.path == '/channel-sender/second.html') {
+        request.response.headers.contentType = ContentType.html;
+        request.response.write('<!DOCTYPE html><html><body></body></html>');
+      } else if (request.uri.path == '/channel-sender/metadata.html') {
+        request.response.headers.contentType = ContentType.html;
+        request.response.write('''
+<!DOCTYPE html><html><body><script>
+Bridge.postMessage('inline');
+</script></body></html>
+''');
+      } else if (request.uri.path == '/channel-sender/frame-host.html') {
+        request.response.headers.contentType = ContentType.html;
+        request.response.write('''
+<!DOCTYPE html>
+<html><body>
+<script>
+window.addEventListener('message', function(event) {
+  const frame = document.getElementById('sender-frame');
+  if (event.source === frame.contentWindow &&
+      event.origin === location.origin && event.data === 'frame-posted') {
+    Bridge.postMessage('frame-ready');
+  }
+});
+</script>
+<iframe id="sender-frame" src="/channel-sender/frame.html"></iframe>
+</body></html>
+''');
+      } else if (request.uri.path == '/channel-sender/frame.html') {
+        request.response.headers.contentType = ContentType.html;
+        request.response.write('''
+<!DOCTYPE html>
+<html><body><script>
+Bridge.postMessage('frame-channel');
+window.chrome.webview.postMessage({
+  __windows_webview_all_type: 'javascriptChannel',
+  channelName: 'Bridge', message: 'frame-direct'
+});
+window.frameSentMessages = true;
+parent.postMessage('frame-posted', location.origin);
+</script></body></html>
+''');
       } else if (request.uri.path.startsWith('/webview_all_download_')) {
         request.response.headers.contentType = ContentType.text;
         request.response.headers.set(
@@ -79,7 +129,7 @@ Future<void> main() async {
       } else {
         fail('unexpected request: ${request.method} ${request.uri}');
       }
-      request.response.close();
+      await request.response.close();
     }),
   );
   final prefixUrl = 'http://${server.address.address}:${server.port}';
@@ -419,6 +469,50 @@ return {
     await expectLater(controller.currentUrl(), throwsStateError);
   });
 
+  testWidgets('Windows HTML loading reports native failures and recovers', (
+    WidgetTester tester,
+  ) async {
+    final controller = WebViewController();
+    final recovered = Completer<void>();
+    try {
+      await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+      await controller.addJavaScriptChannel(
+        'HtmlLoadResult',
+        onMessageReceived: (JavaScriptMessage message) {
+          if (message.message == 'recovered' && !recovered.isCompleted) {
+            recovered.complete();
+          }
+        },
+      );
+      await tester.pumpWidget(WebViewWidget(controller: controller));
+
+      final oversizedHtml =
+          '<!DOCTYPE html><html><body><!--${'x' * (3 * 1024 * 1024)}--></body></html>';
+      await expectLater(
+        controller.loadHtmlString(oversizedHtml),
+        throwsA(
+          isA<PlatformException>()
+              .having((error) => error.code, 'code', 'method_failed')
+              .having((error) => error.details, 'details', <String, Object?>{
+                'operation': 'NavigateToString',
+                'hresult': '0x80070057',
+              }),
+        ),
+      );
+
+      await controller.loadHtmlString('''
+<!DOCTYPE html><html><head><title>Recovered HTML</title></head><body>
+<script>HtmlLoadResult.postMessage('recovered');</script>
+</body></html>
+''');
+      await recovered.future.timeout(const Duration(seconds: 15));
+      expect(await controller.getTitle(), 'Recovered HTML');
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await (controller.platform as WindowsWebViewController).dispose();
+    }
+  }, skip: !Platform.isWindows);
+
   testWidgets('loadRequest', (WidgetTester tester) async {
     final pageFinished = Completer<void>();
 
@@ -434,6 +528,186 @@ return {
     final String? currentUrl = await controller.currentUrl();
     expect(currentUrl, primaryUrl);
   });
+
+  testWidgets('Windows loads empty POST requests', (tester) async {
+    final controller = WebViewController();
+    addTearDown(controller.platform.closeWebViewSession);
+    await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+    var loaded = Completer<void>();
+    Uri? pendingUrl;
+    await controller.setNavigationDelegate(
+      NavigationDelegate(
+        onPageFinished: (url) {
+          if (url == pendingUrl.toString() && !loaded.isCompleted) {
+            loaded.complete();
+          }
+        },
+      ),
+    );
+    await tester.pumpWidget(WebViewWidget(controller: controller));
+
+    for (final Uint8List? body in [null, Uint8List(0)]) {
+      pendingUrl = Uri.parse('$prefixUrl/empty-post?provided=${body != null}');
+      loaded = Completer<void>();
+      await controller.loadRequest(
+        pendingUrl,
+        method: LoadRequestMethod.post,
+        body: body,
+      );
+      await loaded.future.timeout(const Duration(seconds: 15));
+      expect(
+        await controller.runJavaScriptReturningResult(
+          'document.body.innerText.trim()',
+        ),
+        'POST 0',
+      );
+    }
+  }, skip: !Platform.isWindows);
+
+  testWidgets('Windows switches between local files and other pages', (
+    tester,
+  ) async {
+    const firstTitle = 'First local file';
+    const secondTitle = 'Second local file';
+    final directory = await Directory.systemTemp.createTemp('webview_file');
+    addTearDown(() => directory.delete(recursive: true));
+    final first = File('${directory.path}/one/index.html');
+    final second = File('${directory.path}/two/index.html');
+    await first.create(recursive: true);
+    await second.create(recursive: true);
+    await first.writeAsString('<title>$firstTitle</title>');
+    await second.writeAsString('<title>$secondTitle</title>');
+    final controller = WebViewController();
+    addTearDown(controller.platform.closeWebViewSession);
+    await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+    var loaded = Completer<String>();
+    await controller.setNavigationDelegate(
+      NavigationDelegate(
+        onPageFinished: (url) {
+          if (!loaded.isCompleted) loaded.complete(url);
+        },
+      ),
+    );
+    await tester.pumpWidget(WebViewWidget(controller: controller));
+
+    Future<String> navigate(Future<void> Function() load) async {
+      loaded = Completer<String>();
+      await load();
+      return loaded.future.timeout(const Duration(seconds: 15));
+    }
+
+    Future<void> navigateToTitle(
+      Future<void> Function() load,
+      String title,
+    ) async {
+      await navigate(load);
+      expect(
+        await controller.runJavaScriptReturningResult('document.title'),
+        title,
+      );
+    }
+
+    await navigateToTitle(() => controller.loadFile(first.path), firstTitle);
+    await navigateToTitle(() => controller.loadFile(second.path), secondTitle);
+    expect(
+      await navigate(() => controller.loadRequest(Uri.parse(primaryUrl))),
+      primaryUrl,
+    );
+    await navigateToTitle(controller.goBack, secondTitle);
+    await controller.runJavaScript('document.title = "Before reload"');
+    await navigateToTitle(controller.reload, secondTitle);
+    await navigateToTitle(controller.goBack, firstTitle);
+    await navigateToTitle(controller.goForward, secondTitle);
+    expect(await navigate(controller.goForward), primaryUrl);
+    await navigateToTitle(() => controller.loadFile(first.path), firstTitle);
+    await navigateToTitle(
+      () => controller.loadHtmlString('<title>Inline HTML</title>'),
+      'Inline HTML',
+    );
+  }, skip: !Platform.isWindows);
+
+  testWidgets('Linux only reports actual URL changes', (tester) async {
+    final controller = WebViewController();
+    addTearDown(controller.platform.closeWebViewSession);
+    final urls = <String?>[];
+    var loaded = Completer<void>();
+    await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+    await controller.setNavigationDelegate(
+      NavigationDelegate(
+        onUrlChange: (change) => urls.add(change.url),
+        onPageFinished: (_) {
+          if (!loaded.isCompleted) loaded.complete();
+        },
+      ),
+    );
+    await tester.pumpWidget(WebViewWidget(controller: controller));
+    await controller.loadRequest(Uri.parse(primaryUrl));
+    await loaded.future.timeout(const Duration(seconds: 15));
+    expect(urls, [primaryUrl]);
+
+    loaded = Completer<void>();
+    await controller.reload();
+    await loaded.future.timeout(const Duration(seconds: 15));
+    expect(urls, [primaryUrl]);
+
+    await controller.runJavaScript(
+      'history.pushState({}, "", ${jsonEncode(secondaryUrl)})',
+    );
+    await _waitForCondition(
+      () => urls.contains(secondaryUrl),
+      reason: 'The same-document URL change was not reported.',
+    );
+    expect(urls, [primaryUrl, secondaryUrl]);
+  }, skip: !Platform.isLinux);
+
+  testWidgets('Linux delivers alert, confirm, and prompt replies', (
+    tester,
+  ) async {
+    final controller = WebViewController();
+    addTearDown(controller.platform.closeWebViewSession);
+    final loaded = Completer<void>();
+    final alerts = <String>[];
+    final defaults = <String?>[];
+    await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+    await controller.setOnJavaScriptAlertDialog((request) async {
+      alerts.add(request.message);
+    });
+    await controller.setOnJavaScriptConfirmDialog((_) async => true);
+    await controller.setOnJavaScriptTextInputDialog((request) async {
+      defaults.add(request.defaultText);
+      return 'answer';
+    });
+    await controller.setNavigationDelegate(
+      NavigationDelegate(onPageFinished: (_) => loaded.complete()),
+    );
+    await tester.pumpWidget(WebViewWidget(controller: controller));
+    await controller.loadHtmlString('<!doctype html><title>Dialogs</title>');
+    await loaded.future.timeout(const Duration(seconds: 15));
+
+    // Treat GLib criticals as failures while exercising the WebKit dialogs.
+    final setFatalLogMask = DynamicLibrary.open('libglib-2.0.so.0')
+        .lookupFunction<UnsignedInt Function(UnsignedInt), int Function(int)>(
+          'g_log_set_always_fatal',
+        );
+    const errorLogLevel = 1 << 2;
+    const criticalLogLevel = 1 << 3;
+    final previousLogMask = setFatalLogMask(errorLogLevel | criticalLogLevel);
+    addTearDown(() => setFatalLogMask(previousLogMask));
+
+    await controller.runJavaScript('alert("hello")');
+    expect(alerts, ['hello']);
+    expect(
+      await controller.runJavaScriptReturningResult('confirm("ok?")'),
+      true,
+    );
+    expect(
+      await controller.runJavaScriptReturningResult(
+        'prompt("value?", "default")',
+      ),
+      'answer',
+    );
+    expect(defaults, ['default']);
+  }, skip: !Platform.isLinux);
 
   testWidgets('Linux native view receives system pointer and keyboard input', (
     WidgetTester tester,
@@ -529,6 +803,8 @@ return {
       (Object value) => value == true,
     );
 
+    // Settle the window's initial layout before using system coordinates.
+    await tester.pumpAndSettle();
     final _X11Window window = await _findCurrentX11Window();
     await _runXdotool(<String>['windowfocus', window.id]);
     await _moveX11Pointer(
@@ -678,6 +954,7 @@ return {
 ''');
     await pageFinished.future.timeout(const Duration(seconds: 10));
 
+    await tester.pumpAndSettle();
     final _X11Window window = await _findCurrentX11Window();
     await _runXdotool(<String>['windowfocus', window.id]);
     final bool propagatedDeviceEvents =
@@ -728,6 +1005,155 @@ return {
     await _runXdotool(<String>['click', '1']);
     await restoredWebPointerDown.future.timeout(const Duration(seconds: 5));
   });
+
+  testWidgets(
+    'Linux native view clips rounded Flutter containers and routes corner input',
+    (WidgetTester tester) async {
+      if (!Platform.isLinux) return;
+      if (!await _hasExecutable('xdotool')) {
+        if (Platform.environment['CI'] == 'true') {
+          fail('xdotool is required for the Linux rounded clipping test.');
+        }
+        return;
+      }
+
+      final loaded = Completer<void>();
+      final controller = WebViewController();
+      var radius = 8.0;
+      var visible = true;
+      var flutterTaps = 0;
+      Completer<void>? nextFlutterTap;
+      late StateSetter setTestState;
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await (controller.platform as LinuxWebViewController).dispose();
+      });
+      await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+      await controller.setNavigationDelegate(
+        NavigationDelegate(
+          onPageFinished: (_) {
+            if (!loaded.isCompleted) loaded.complete();
+          },
+        ),
+      );
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: StatefulBuilder(
+            builder: (context, setState) {
+              setTestState = setState;
+              return Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      flutterTaps++;
+                      nextFlutterTap?.complete();
+                      nextFlutterTap = null;
+                    },
+                    child: const ColoredBox(color: Color(0xFF00FFFF)),
+                  ),
+                  if (visible)
+                    Center(
+                      child: SizedBox(
+                        width: 240,
+                        height: 180,
+                        // Same ClipPath/ShapeBorderClipper combination used by
+                        // fluent_ui NavigationView, including its 8px corner.
+                        child: ClipPath(
+                          clipper: ShapeBorderClipper(
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.only(
+                                topLeft: Radius.circular(radius),
+                              ),
+                            ),
+                          ),
+                          child: WebViewWidget(controller: controller),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+      await controller.loadHtmlString('''
+<!DOCTYPE html><html><head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>html,body{margin:0;width:100%;height:100%;background:#ff00ff}</style>
+</head><body onmousedown="window.pointerDowns++">
+<script>window.pointerDowns=0;</script></body></html>
+''');
+      await loaded.future.timeout(const Duration(seconds: 10));
+      await tester.pumpAndSettle();
+      final rect = tester.getRect(find.byType(WebViewWidget));
+      final corner = rect.topLeft + const Offset(1, 1);
+      final window = await _findCurrentX11Window();
+      await _runXdotool(<String>['windowfocus', window.id]);
+      final scale =
+          window.width /
+          tester.view.physicalSize.width *
+          tester.view.devicePixelRatio;
+      // The runner may put a GTK title bar above FlView. X11 coordinates
+      // include it; Flutter's view metrics and widget positions do not.
+      final contentTop =
+          window.height -
+          tester.view.physicalSize.height *
+              window.width /
+              tester.view.physicalSize.width;
+      Future<void> click(Offset point) async {
+        await _moveX11Pointer(
+          window,
+          x: (point.dx * scale).round(),
+          y: (contentTop + point.dy * scale).round(),
+        );
+        await _runXdotool(<String>['click', '1']);
+      }
+
+      final propagate = tester.binding.shouldPropagateDevicePointerEvents;
+      tester.binding.shouldPropagateDevicePointerEvents = true;
+      try {
+        await click(rect.center);
+        await _waitForJavaScriptResult(controller, 'window.pointerDowns', 1);
+        nextFlutterTap = Completer<void>();
+        final firstCornerTap = nextFlutterTap!.future;
+        await click(corner);
+        await firstCornerTap.timeout(const Duration(seconds: 5));
+        await _waitForJavaScriptResult(controller, 'window.pointerDowns', 1);
+
+        setTestState(() => radius = 0);
+        await tester.pumpAndSettle();
+        await click(corner);
+        await _waitForJavaScriptResult(controller, 'window.pointerDowns', 2);
+        expect(flutterTaps, 1);
+
+        setTestState(() => visible = false);
+        await tester.pumpAndSettle();
+        nextFlutterTap = Completer<void>();
+        final hiddenViewTap = nextFlutterTap!.future;
+        await click(rect.center);
+        await hiddenViewTap.timeout(const Duration(seconds: 5));
+        await _waitForJavaScriptResult(controller, 'window.pointerDowns', 2);
+
+        setTestState(() {
+          visible = true;
+          radius = 8;
+        });
+        await tester.pumpAndSettle();
+        nextFlutterTap = Completer<void>();
+        final restoredCornerTap = nextFlutterTap!.future;
+        await click(corner);
+        await restoredCornerTap.timeout(const Duration(seconds: 5));
+        await click(rect.center);
+        await _waitForJavaScriptResult(controller, 'window.pointerDowns', 3);
+        expect(flutterTaps, 3);
+      } finally {
+        tester.binding.shouldPropagateDevicePointerEvents = propagate;
+      }
+    },
+  );
 
   testWidgets('runJavaScriptReturningResult', (WidgetTester tester) async {
     final pageFinished = Completer<void>();
@@ -801,6 +1227,297 @@ return {
     await controller.runJavaScript('Echo.postMessage("hello");');
     await expectLater(channelCompleter.future, completion('hello'));
   });
+
+  testWidgets(
+    'JavaScript message metadata follows document and frame',
+    (WidgetTester tester) async {
+      const timeout = Duration(seconds: 15);
+      final firstUrl = '$prefixUrl/channel-sender/metadata.html';
+      final changedUrl = '$prefixUrl/channel-sender/changed?query=1#fragment';
+      final received = <String, Completer<JavaScriptMessage>>{
+        for (final text in <String>[
+          'document-start',
+          'inline',
+          'history',
+          'child',
+          'opaque',
+          if (Platform.isAndroid) ...<String>[
+            '42',
+            'custom string',
+            'null',
+            'undefined',
+            '[object ArrayBuffer]',
+          ],
+        ])
+          text: Completer<JavaScriptMessage>(),
+      };
+      final controller = WebViewController();
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        if (controller.platform is LinuxWebViewController) {
+          await (controller.platform as LinuxWebViewController).dispose();
+        }
+      });
+      await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+      final loaded = Completer<void>();
+      await controller.setNavigationDelegate(
+        NavigationDelegate(
+          onPageFinished: (_) {
+            if (!loaded.isCompleted) loaded.complete();
+          },
+        ),
+      );
+      await controller.addJavaScriptChannel(
+        'Bridge',
+        onMessageReceived: (JavaScriptMessage message) {
+          final pending = received[message.message];
+          if (pending != null && !pending.isCompleted) {
+            pending.complete(message);
+          }
+        },
+      );
+      final supportsStart = await controller.isUserScriptInjectionSupported(
+        WebViewUserScriptInjectionTime.documentStart,
+      );
+      if (supportsStart) {
+        await controller.addUserScript(
+          const WebViewUserScript(
+            source: "Bridge.postMessage('document-start');",
+          ),
+        );
+      }
+      await controller.loadRequest(Uri.parse(firstUrl));
+      await tester.pumpWidget(WebViewWidget(controller: controller));
+      await loaded.future.timeout(timeout);
+      final inline = await received['inline']!.future.timeout(timeout);
+      // Android retains its legacy bridge on WebViews without the required
+      // native listener/script features. That bridge must not invent a sender.
+      final legacyAndroid =
+          Platform.isAndroid &&
+          !(await android_types.WebViewFeature.isFeatureSupported(
+                'WEB_MESSAGE_LISTENER',
+              ) &&
+              await android_types.WebViewFeature.isFeatureSupported(
+                'DOCUMENT_START_SCRIPT',
+              ));
+      if (!legacyAndroid) {
+        expect(inline.sourceOrigin, prefixUrl);
+        expect(inline.isMainFrame, isTrue);
+      } else {
+        expect(inline.sourceUrl, isNull);
+        expect(inline.isMainFrame, isNull);
+      }
+      if (!Platform.isAndroid) expect(inline.sourceUrl, firstUrl);
+      if (supportsStart) {
+        final early = await received['document-start']!.future.timeout(timeout);
+        // Linux can safely fall back before its isolated world is initialized.
+        if (!Platform.isLinux || early.sourceOrigin != null) {
+          expect(early.sourceOrigin, legacyAndroid ? null : prefixUrl);
+          expect(early.isMainFrame, legacyAndroid ? null : true);
+        } else {
+          expect(early.sourceUrl, isNull);
+          expect(early.isMainFrame, isNull);
+        }
+      }
+      await controller.runJavaScript('''
+history.pushState(null, '', '/channel-sender/changed?query=1#fragment');
+Bridge.postMessage('history');
+for (const type of ['child', 'opaque']) {
+  const frame = document.createElement('iframe');
+  if (type === 'opaque') frame.setAttribute('sandbox', 'allow-scripts');
+  frame.srcdoc = '<script>Bridge.postMessage("' + type + '")<\\/script>';
+  document.body.appendChild(frame);
+}
+null;
+''');
+      final history = await received['history']!.future.timeout(timeout);
+      final child = await received['child']!.future.timeout(timeout);
+      final opaque = await received['opaque']!.future.timeout(timeout);
+      if (Platform.isAndroid && !legacyAndroid) {
+        await controller.runJavaScript('''
+Bridge.postMessage(42);
+Bridge.postMessage({toString: function() { return 'custom string'; }});
+Bridge.postMessage(null);
+Bridge.postMessage(undefined);
+Bridge.postMessage(new ArrayBuffer(1));
+null;
+''');
+        for (final text in <String>[
+          '42',
+          'custom string',
+          'null',
+          'undefined',
+          '[object ArrayBuffer]',
+        ]) {
+          final message = await received[text]!.future.timeout(timeout);
+          expect(message.message, text);
+          expect(message.sourceOrigin, prefixUrl);
+          expect(message.isMainFrame, isTrue);
+        }
+      }
+      if (!Platform.isAndroid) expect(history.sourceUrl, changedUrl);
+      if (!legacyAndroid) {
+        expect(history.sourceOrigin, prefixUrl);
+        expect(history.isMainFrame, isTrue);
+        expect(child.sourceOrigin, prefixUrl);
+        expect(child.isMainFrame, isFalse);
+        expect(opaque.sourceOrigin, 'null');
+        expect(opaque.isMainFrame, isFalse);
+      } else {
+        for (final message in <JavaScriptMessage>[history, child, opaque]) {
+          expect(message.sourceUrl, isNull);
+          expect(message.sourceOrigin, isNull);
+          expect(message.isMainFrame, isNull);
+        }
+      }
+    },
+    skip:
+        !(Platform.isAndroid ||
+            Platform.isIOS ||
+            Platform.isMacOS ||
+            Platform.isLinux),
+  );
+
+  testWidgets(
+    'Windows channel sources follow navigation and ignore payload metadata',
+    (WidgetTester tester) async {
+      const timeout = Duration(seconds: 15);
+      final String firstUrl = '$prefixUrl/channel-sender/first.html';
+      final String secondUrl = '$prefixUrl/channel-sender/second.html';
+      final loaded = <String, Completer<void>>{
+        firstUrl: Completer<void>(),
+        secondUrl: Completer<void>(),
+      };
+      final received = <String, Completer<JavaScriptMessage>>{
+        for (final text in <String>['first', 'forged-source', 'second'])
+          text: Completer<JavaScriptMessage>(),
+      };
+      final controller = WebViewController();
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await (controller.platform as WindowsWebViewController).dispose();
+      });
+      await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+      await controller.setNavigationDelegate(
+        NavigationDelegate(
+          onPageFinished: (String url) {
+            final Completer<void>? completer = loaded[url];
+            if (completer != null && !completer.isCompleted) {
+              completer.complete();
+            }
+          },
+        ),
+      );
+      final messages = <JavaScriptMessage>[];
+      await controller.addJavaScriptChannel(
+        'Bridge',
+        onMessageReceived: (JavaScriptMessage message) {
+          messages.add(message);
+          final completer = received[message.message];
+          if (completer != null && !completer.isCompleted) {
+            completer.complete(message);
+          }
+        },
+      );
+
+      await controller.loadRequest(Uri.parse(firstUrl));
+      await tester.pumpWidget(WebViewWidget(controller: controller));
+      await loaded[firstUrl]!.future.timeout(timeout);
+      await controller.runJavaScript('''
+Bridge.postMessage('first');
+window.chrome.webview.postMessage({
+  __windows_webview_all_type: 'javascriptChannel',
+  channelName: 'Bridge', message: 'forged-source',
+  source: 'https://forged.invalid/', sourceUrl: 'https://forged.invalid/',
+  isMainFrame: false
+});
+''');
+      final first = await received['first']!.future.timeout(timeout);
+      final forged = await received['forged-source']!.future.timeout(timeout);
+      for (final message in <JavaScriptMessage>[first, forged]) {
+        expect(message.sourceUrl, firstUrl);
+        expect(message.isMainFrame, isTrue);
+      }
+
+      await controller.loadRequest(Uri.parse(secondUrl));
+      await loaded[secondUrl]!.future.timeout(timeout);
+      await controller.runJavaScript("Bridge.postMessage('second');");
+      final second = await received['second']!.future.timeout(timeout);
+      expect(second.sourceUrl, secondUrl);
+      expect(second.isMainFrame, isTrue);
+      expect(messages.map((message) => message.message).toList(), <String>[
+        'first',
+        'forged-source',
+        'second',
+      ]);
+    },
+    skip: !Platform.isWindows,
+  );
+
+  testWidgets(
+    'Windows iframe posts stay out of the top-level JavaScript channel',
+    (WidgetTester tester) async {
+      const timeout = Duration(seconds: 15);
+      final String hostUrl = '$prefixUrl/channel-sender/frame-host.html';
+      final loaded = Completer<void>();
+      final frameReady = Completer<void>();
+      final barrier = Completer<void>();
+      final controller = WebViewController();
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await (controller.platform as WindowsWebViewController).dispose();
+      });
+      await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+      await controller.setNavigationDelegate(
+        NavigationDelegate(
+          onPageFinished: (String url) {
+            if (url == hostUrl && !loaded.isCompleted) {
+              loaded.complete();
+            }
+          },
+        ),
+      );
+      final messages = <JavaScriptMessage>[];
+      await controller.addJavaScriptChannel(
+        'Bridge',
+        onMessageReceived: (JavaScriptMessage message) {
+          messages.add(message);
+          if (message.message == 'frame-ready' && !frameReady.isCompleted) {
+            frameReady.complete();
+          } else if (message.message == 'barrier' && !barrier.isCompleted) {
+            barrier.complete();
+          }
+        },
+      );
+
+      await controller.loadRequest(Uri.parse(hostUrl));
+      await tester.pumpWidget(WebViewWidget(controller: controller));
+      await loaded.future.timeout(timeout);
+      // The frame acknowledges only after both native post calls return;
+      // the top document checks its window and origin before relaying it.
+      await frameReady.future.timeout(timeout);
+      expect(
+        await controller.runJavaScriptReturningResult(
+          "document.getElementById('sender-frame')"
+          '.contentWindow.frameSentMessages',
+        ),
+        isTrue,
+      );
+      // Complete a top-document round trip after the frame's acknowledgement;
+      // WebView2 does not promise a total message ordering across frames.
+      await controller.runJavaScript("Bridge.postMessage('barrier');");
+      await barrier.future.timeout(timeout);
+      expect(messages.map((message) => message.message).toList(), <String>[
+        'frame-ready',
+        'barrier',
+      ]);
+      for (final message in messages) {
+        expect(message.sourceUrl, hostUrl);
+        expect(message.isMainFrame, isTrue);
+      }
+    },
+    skip: !Platform.isWindows,
+  );
 
   testWidgets('resize webview', (WidgetTester tester) async {
     final initialResizeCompleter = Completer<void>();
@@ -1183,7 +1900,11 @@ return {
         ScrollPositionChange? recordedPosition;
         await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
         await controller.setNavigationDelegate(
-          NavigationDelegate(onPageFinished: (_) => pageLoaded.complete()),
+          NavigationDelegate(
+            onPageFinished: (_) {
+              if (!pageLoaded.isCompleted) pageLoaded.complete();
+            },
+          ),
         );
         await controller.setOnScrollPositionChange((
           ScrollPositionChange contentOffsetChange,
@@ -1242,6 +1963,32 @@ return {
         );
         expect(recordedPosition?.x, closeTo(xScroll * 2, 1));
         expect(recordedPosition?.y, closeTo(yScroll * 2, 1));
+
+        if (Platform.isWindows || Platform.isLinux) {
+          for (final closeDocument in <bool>[false, true]) {
+            await controller.runJavaScript('''
+              (function() {
+                const root = document.documentElement;
+                document.open();
+                document.appendChild(root);
+                ${closeDocument ? 'document.close();' : ''}
+              })();
+            ''');
+            recordedPosition = null;
+            final targetX = closeDocument ? 150 : 250;
+            final targetY = closeDocument ? 200 : 300;
+            await controller.scrollTo(targetX, targetY);
+            await _waitForCondition(
+              () =>
+                  _isWithinOnePixel(recordedPosition?.x, targetX) &&
+                  _isWithinOnePixel(recordedPosition?.y, targetY),
+              reason: 'Scroll callbacks did not recover after document.open().',
+            );
+            final position = await controller.getScrollPosition();
+            expect(position.dx, closeTo(targetX, 1));
+            expect(position.dy, closeTo(targetY, 1));
+          }
+        }
       });
     },
     // Scroll position is currently not implemented for macOS.
@@ -1572,6 +2319,7 @@ return {
       await _waitForCondition(() async {
         try {
           return await controller.runJavaScriptReturningResult(
+                'document.body !== null && '
                 'document.body.innerText.includes("Authorized")',
               ) ==
               true;

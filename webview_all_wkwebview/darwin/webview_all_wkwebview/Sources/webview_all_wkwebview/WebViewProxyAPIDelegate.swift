@@ -33,8 +33,22 @@ private func normalizedJavaScriptError(_ error: NSError) -> (
 #endif
 
 class WebViewImpl: WKWebView {
+  #if os(macOS)
+    var browserContextMenusEnabled: Bool?
+    override func menu(for event: NSEvent) -> NSMenu? {
+      if browserContextMenusEnabled == false { return nil }
+      return super.menu(for: event)
+    }
+  #endif
+  var navigationPolicyGeneration: UInt64 = 0
+
   let api: PigeonApiProtocolWKWebView
-  unowned let registrar: ProxyAPIRegistrar
+  private weak var registrar: ProxyAPIRegistrar?
+
+  var attachedRegistrar: ProxyAPIRegistrar? {
+    guard let registrar, !registrar.ignoreCallsToDart else { return nil }
+    return registrar
+  }
 
   init(
     api: PigeonApiProtocolWKWebView, registrar: ProxyAPIRegistrar, frame: CGRect,
@@ -43,6 +57,7 @@ class WebViewImpl: WKWebView {
     self.api = api
     self.registrar = registrar
     super.init(frame: frame, configuration: configuration)
+    BrowserProfiles.register(self)
     #if os(iOS)
       scrollView.contentInsetAdjustmentBehavior = .never
       scrollView.automaticallyAdjustsScrollIndicatorInsets = false
@@ -57,6 +72,7 @@ class WebViewImpl: WKWebView {
     forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?,
     context: UnsafeMutableRawPointer?
   ) {
+    guard let registrar else { return }
     NSObjectImpl.handleObserveValue(
       withApi: (api as! PigeonApiWKWebView).pigeonApiNSObject, registrar: registrar,
       instance: self as NSObject,
@@ -93,6 +109,172 @@ class WebViewImpl: WKWebView {
 class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIViewWKWebView,
   PigeonApiDelegateNSViewWKWebView
 {
+
+  private func fileSelectorSupported() -> Bool {
+    #if os(macOS)
+      return true
+    #elseif compiler(>=6.1)
+      if #available(iOS 18.4, *) { return true }
+      return false
+    #else
+      return false
+    #endif
+  }
+  private func enableFileSelector(_ view: WKWebView, _ enabled: Bool) {
+    guard let delegate = view.uiDelegate as? UIDelegateImpl else { return }
+    delegate.fileSelectorEnabled = enabled
+    if !enabled { delegate.cancelFileSelections() }
+    // Refresh WebKit's cached optional-delegate-method flags.
+    view.uiDelegate = nil
+    view.uiDelegate = delegate
+  }
+  func isFileSelectorSupported(pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView)
+    throws -> Bool
+  { fileSelectorSupported() }
+  func setFileSelectorEnabled(
+    pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView, enabled: Bool
+  ) throws { enableFileSelector(pigeonInstance, enabled) }
+  func isFileSelectorSupported(pigeonApi: PigeonApiNSViewWKWebView, pigeonInstance: WKWebView)
+    throws -> Bool
+  { fileSelectorSupported() }
+  func setFileSelectorEnabled(
+    pigeonApi: PigeonApiNSViewWKWebView, pigeonInstance: WKWebView, enabled: Bool
+  ) throws { enableFileSelector(pigeonInstance, enabled) }
+  func stopLoading(pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView) throws {
+    try stopLoading(pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance)
+  }
+  func getNavigationHistory(pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView) throws
+    -> [String: Any?]
+  {
+    try getNavigationHistory(
+      pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance)
+  }
+  func goToHistoryIndex(
+    pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView, index: Int64
+  ) throws -> Bool {
+    try goToHistoryIndex(
+      pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance, index: index)
+  }
+  func findText(
+    pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView, text: String, forward: Bool,
+    caseSensitive: Bool, wrapAround: Bool,
+    completion: @escaping (Result<[String: Any?], Error>) -> Void
+  ) {
+    findText(
+      pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance, text: text,
+      forward: forward, caseSensitive: caseSensitive, wrapAround: wrapAround, completion: completion
+    )
+  }
+  func clearFindMatches(
+    pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView,
+    completion: @escaping (Result<Void, Error>) -> Void
+  ) {
+    clearFindMatches(
+      pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance,
+      completion: completion)
+  }
+
+  func stopLoading(pigeonApi: PigeonApiNSViewWKWebView, pigeonInstance: WKWebView) throws {
+    try stopLoading(pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance)
+  }
+  func getNavigationHistory(pigeonApi: PigeonApiNSViewWKWebView, pigeonInstance: WKWebView) throws
+    -> [String: Any?]
+  {
+    try getNavigationHistory(
+      pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance)
+  }
+  func goToHistoryIndex(
+    pigeonApi: PigeonApiNSViewWKWebView, pigeonInstance: WKWebView, index: Int64
+  ) throws -> Bool {
+    try goToHistoryIndex(
+      pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance, index: index)
+  }
+  func findText(
+    pigeonApi: PigeonApiNSViewWKWebView, pigeonInstance: WKWebView, text: String, forward: Bool,
+    caseSensitive: Bool, wrapAround: Bool,
+    completion: @escaping (Result<[String: Any?], Error>) -> Void
+  ) {
+    findText(
+      pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance, text: text,
+      forward: forward, caseSensitive: caseSensitive, wrapAround: wrapAround, completion: completion
+    )
+  }
+  func clearFindMatches(
+    pigeonApi: PigeonApiNSViewWKWebView, pigeonInstance: WKWebView,
+    completion: @escaping (Result<Void, Error>) -> Void
+  ) {
+    clearFindMatches(
+      pigeonApi: pigeonApi.pigeonApiWKWebView, pigeonInstance: pigeonInstance,
+      completion: completion)
+  }
+  func stopLoading(pigeonApi: PigeonApiWKWebView, pigeonInstance: WKWebView) throws {
+    (pigeonInstance as? WebViewImpl)?.navigationPolicyGeneration &+= 1
+    pigeonInstance.stopLoading()
+  }
+
+  func getNavigationHistory(pigeonApi: PigeonApiWKWebView, pigeonInstance: WKWebView) throws
+    -> [String: Any?]
+  {
+    let list = pigeonInstance.backForwardList
+    guard let current = list.currentItem else {
+      return ["items": [], "currentIndex": -1]
+    }
+    let items = list.backList + [current] + list.forwardList
+    return [
+      "currentIndex": list.backList.count,
+      "items": items.map {
+        [
+          "url": $0.url.absoluteString, "originalUrl": $0.initialURL.absoluteString,
+          "title": $0.title,
+        ] as [String: Any?]
+      },
+    ]
+  }
+
+  func goToHistoryIndex(pigeonApi: PigeonApiWKWebView, pigeonInstance: WKWebView, index: Int64)
+    throws -> Bool
+  {
+    let list = pigeonInstance.backForwardList
+    guard let current = list.currentItem else { return false }
+    let items = list.backList + [current] + list.forwardList
+    guard index >= 0 && index < Int64(items.count) else { return false }
+    if index != Int64(list.backList.count) {
+      (pigeonInstance as? WebViewImpl)?.navigationPolicyGeneration &+= 1
+      pigeonInstance.go(to: items[Int(index)])
+    }
+    return true
+  }
+
+  func findText(
+    pigeonApi: PigeonApiWKWebView, pigeonInstance: WKWebView, text: String, forward: Bool,
+    caseSensitive: Bool, wrapAround: Bool,
+    completion: @escaping (Result<[String: Any?], Error>) -> Void
+  ) {
+    let configuration = WKFindConfiguration()
+    configuration.backwards = !forward
+    configuration.caseSensitive = caseSensitive
+    configuration.wraps = wrapAround
+    let reply = pigeonApi.pigeonRegistrar.replyWhileAttached(completion)
+    pigeonInstance.find(text, configuration: configuration) { result in
+      reply(.success(["matchFound": result.matchFound]))
+    }
+  }
+
+  func clearFindMatches(
+    pigeonApi: PigeonApiWKWebView, pigeonInstance: WKWebView,
+    completion: @escaping (Result<Void, Error>) -> Void
+  ) {
+    let registrar = pigeonApi.pigeonRegistrar
+    let reply = registrar.replyWhileAttached(completion)
+    pigeonInstance.find("", configuration: WKFindConfiguration()) { [weak registrar] _ in
+      guard let registrar, !registrar.ignoreCallsToDart else { return }
+      pigeonInstance.evaluateJavaScript("window.getSelection()?.removeAllRanges(); null") {
+        _, error in
+        if let error = error { reply(.failure(error)) } else { reply(.success(())) }
+      }
+    }
+  }
+
   func getUIViewWKWebViewAPI(_ api: PigeonApiNSViewWKWebView) -> PigeonApiUIViewWKWebView {
     return api.pigeonRegistrar.apiDelegate.pigeonApiUIViewWKWebView(api.pigeonRegistrar)
   }
@@ -108,9 +290,10 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   func pigeonDefaultConstructor(
     pigeonApi: PigeonApiUIViewWKWebView, initialConfiguration: WKWebViewConfiguration
   ) throws -> WKWebView {
+    let configuration = ResourceSchemeHandler.configuration(from: initialConfiguration)
     return WebViewImpl(
       api: pigeonApi.pigeonApiWKWebView, registrar: pigeonApi.pigeonRegistrar as! ProxyAPIRegistrar,
-      frame: CGRect(), configuration: initialConfiguration)
+      frame: CGRect(), configuration: configuration)
   }
 
   func pigeonDefaultConstructor(
@@ -123,7 +306,9 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   func configuration(pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView)
     -> WKWebViewConfiguration
   {
-    return pigeonInstance.configuration
+    let configuration = pigeonInstance.configuration
+    BrowserProfiles.track(configuration, store: configuration.websiteDataStore, manager: pigeonApi.pigeonRegistrar.instanceManager)
+    return configuration
   }
 
   func configuration(pigeonApi: PigeonApiNSViewWKWebView, pigeonInstance: WKWebView) throws
@@ -150,7 +335,7 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   func setNavigationDelegate(
     pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView, delegate: WKNavigationDelegate
   ) throws {
-    pigeonInstance.navigationDelegate = delegate
+    DownloadBridgeChannel.setNavigationDelegate(delegate, on: pigeonInstance)
   }
 
   func setNavigationDelegate(
@@ -186,7 +371,9 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   func load(
     pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView, request: URLRequestWrapper
   ) throws {
-    pigeonInstance.load(request.value)
+    let navigation = pigeonInstance.load(request.value)
+    DownloadBridgeChannel.noteNavigation(
+      on: pigeonInstance, navigation: navigation, url: request.value.url)
   }
 
   func load(
@@ -199,6 +386,7 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   func loadHtmlString(
     pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView, string: String, baseUrl: String?
   ) throws {
+    (pigeonInstance as? WebViewImpl)?.navigationPolicyGeneration &+= 1
     pigeonInstance.loadHTMLString(string, baseURL: baseUrl != nil ? URL(string: baseUrl!)! : nil)
   }
 
@@ -216,6 +404,8 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   ) throws {
     let fileURL = URL(fileURLWithPath: url, isDirectory: false)
     let readAccessURL = URL(fileURLWithPath: readAccessUrl, isDirectory: true)
+
+    (pigeonInstance as? WebViewImpl)?.navigationPolicyGeneration &+= 1
 
     pigeonInstance.loadFileURL(fileURL, allowingReadAccessTo: readAccessURL)
   }
@@ -236,6 +426,7 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
     let url = registrar.assetManager.urlForAsset(key)
 
     if let url = url {
+      (pigeonInstance as? WebViewImpl)?.navigationPolicyGeneration &+= 1
       pigeonInstance.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
     } else {
       let assetFilePath = registrar.assetManager.lookupKeyForAsset(key)
@@ -272,6 +463,7 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   }
 
   func goBack(pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView) throws {
+    (pigeonInstance as? WebViewImpl)?.navigationPolicyGeneration &+= 1
     pigeonInstance.goBack()
   }
 
@@ -280,6 +472,7 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   }
 
   func goForward(pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView) throws {
+    (pigeonInstance as? WebViewImpl)?.navigationPolicyGeneration &+= 1
     pigeonInstance.goForward()
   }
 
@@ -288,6 +481,7 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   }
 
   func reload(pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView) throws {
+    (pigeonInstance as? WebViewImpl)?.navigationPolicyGeneration &+= 1
     pigeonInstance.reload()
   }
 
@@ -334,21 +528,22 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
     pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView, javaScriptString: String,
     completion: @escaping (Result<Any?, Error>) -> Void
   ) {
+    let reply = pigeonApi.pigeonRegistrar.replyWhileAttached(completion)
     pigeonInstance.evaluateJavaScript(javaScriptString) { result, error in
       if error == nil {
         if let optionalResult = result as Any?? {
           switch optionalResult {
           case .none:
-            completion(.success(nil))
+            reply(.success(nil))
           case .some(let value):
             if value is String || value is NSNumber {
-              completion(.success(value))
+              reply(.success(value))
             } else {
               let className = String(describing: value)
               debugPrint(
                 "Return type of evaluateJavaScript is not directly supported: \(className). Returned description of value."
               )
-              completion(.success((value as AnyObject).description))
+              reply(.success((value as AnyObject).description))
             }
           }
         }
@@ -356,9 +551,31 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
         let error = PigeonError(
           code: "FWFEvaluateJavaScriptError", message: "Failed evaluating JavaScript.",
           details: error! as NSError)
-        completion(.failure(error))
+        reply(.failure(error))
       }
     }
+  }
+
+  func evaluateJavaScriptInWorld(
+    pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView, source: String,
+    worldName: String,
+    completion: @escaping (Result<Any?, Error>) -> Void
+  ) {
+    let reply = pigeonApi.pigeonRegistrar.replyWhileAttached(completion)
+    pigeonInstance.evaluateJavaScript(source, in: nil, in: WKContentWorld.world(name: worldName)) {
+      result in
+      reply(result.map { $0 as Any? })
+    }
+  }
+
+  func evaluateJavaScriptInWorld(
+    pigeonApi: PigeonApiNSViewWKWebView, pigeonInstance: WKWebView, source: String,
+    worldName: String,
+    completion: @escaping (Result<Any?, Error>) -> Void
+  ) {
+    evaluateJavaScriptInWorld(
+      pigeonApi: getUIViewWKWebViewAPI(pigeonApi), pigeonInstance: pigeonInstance,
+      source: source, worldName: worldName, completion: completion)
   }
 
   func callAsyncJavaScript(
@@ -375,13 +592,14 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
       return
     }
 
+    let reply = pigeonApi.pigeonRegistrar.replyWhileAttached(completion)
     let nativeArguments = arguments.mapValues { value in value ?? NSNull() }
     pigeonInstance.callAsyncJavaScript(
       functionBody, arguments: nativeArguments, in: nil, in: .page
     ) { result in
       switch result {
       case .success(let value):
-        completion(.success(value))
+        reply(.success(value))
       case .failure(let error):
         let nativeError = error as NSError
         let normalizedError = normalizedJavaScriptError(nativeError)
@@ -397,7 +615,7 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
         if let stack = normalizedError.stack {
           details["stack"] = stack
         }
-        completion(
+        reply(
           .failure(
             PigeonError(
               code: "FWFCallAsyncJavaScriptError",
@@ -408,10 +626,21 @@ class WebViewProxyAPIDelegate: PigeonApiDelegateWKWebView, PigeonApiDelegateUIVi
   }
 
   func dispose(pigeonApi: PigeonApiUIViewWKWebView, pigeonInstance: WKWebView) throws {
+    BrowserOperationsChannel.cancel(pigeonInstance)
+    (pigeonInstance.uiDelegate as? UIDelegateImpl)?.cancelFileSelections()
+    DownloadBridgeChannel.dispose(pigeonInstance)
+    ResourceSchemeHandler.close(pigeonInstance)
+    (pigeonInstance as? WebViewImpl)?.navigationPolicyGeneration &+= 1
     pigeonInstance.stopLoading()
     pigeonInstance.navigationDelegate = nil
     pigeonInstance.uiDelegate = nil
     pigeonInstance.removeFromSuperview()
+    // Complete native ownership release before the dispose reply. Dart's
+    // Pigeon finalizer uses another asynchronous channel and is not a barrier.
+    let manager = pigeonApi.pigeonRegistrar.instanceManager
+    if let identifier = manager.identifierWithStrongReference(forInstance: pigeonInstance) {
+      let _: WKWebView? = try manager.removeInstance(withIdentifier: identifier)
+    }
   }
 
   func evaluateJavaScript(

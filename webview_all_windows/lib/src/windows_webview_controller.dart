@@ -8,10 +8,17 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
+// Keep the WebView2 recovery controls available on Flutter 3.35.
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart'
+    show FilledButton, Material, MaterialType, OutlinedButton;
 import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/widgets.dart';
 import 'package:path/path.dart' as path;
 import 'package:webview_platform_interface/webview_platform_interface.dart';
+
+import 'windows_webview_cookie_manager.dart';
+import 'windows_webview_data_manager.dart';
 
 import 'windows_webview_types.dart' as native_types;
 import 'windows_webview_native.dart' as native_webview;
@@ -30,6 +37,13 @@ String _createWindowsVirtualHost(String prefix) {
     growable: false,
   ).join();
   return '$prefix-$token.webview.invalid';
+}
+
+class _LocalFolderMapping {
+  _LocalFolderMapping(this.host);
+
+  final String host;
+  Future<void>? registration;
 }
 
 Future<void> _disposeFinalizedWindowsWebView(
@@ -102,6 +116,10 @@ class WindowsWebViewControllerCreationParams
     extends PlatformWebViewControllerCreationParams {
   /// Creates a new [WindowsWebViewControllerCreationParams].
   const WindowsWebViewControllerCreationParams({
+    super.sessionMode,
+    super.mediaPlaybackPolicy,
+    super.profileName,
+    super.customSchemes,
     this.popupWindowPolicy = WindowsPopupWindowPolicy.allow,
     this.devToolsEnabled = false,
     this.browserAcceleratorKeysEnabled,
@@ -115,7 +133,7 @@ class WindowsWebViewControllerCreationParams
     this.devToolsEnabled = false,
     this.browserAcceleratorKeysEnabled,
     this.downloadsEnabled,
-  });
+  }) : super.fromPlatformWebViewControllerCreationParams(params);
 
   /// How popup windows should be handled.
   ///
@@ -190,22 +208,503 @@ class WindowsNavigationDelegateCreationParams
 }
 
 /// A WebView2-backed implementation of [PlatformWebViewController].
-class WindowsWebViewController extends PlatformWebViewController {
+class WindowsWebViewController extends PlatformWebViewController
+    with WebViewResourceControllerMixin, WebViewNetworkControllerMixin {
+  @override
+  Future<bool> setPageZoom(double factor) async {
+    if (!acceptsPageZoom(factor)) return false;
+    return browserOperation('setPageZoom', false, () async {
+      await setZoomFactor(factor);
+      return true;
+    });
+  }
+
+  @override
+  Future<WebViewBrowserCapabilities> getBrowserCapabilities() async {
+    await _ensureInitialized();
+    final find = await _webviewController.supportsFind();
+    final pdf = await _webviewController.supportsPdf();
+    final newWindows = await _webviewController.supportsNewWindows();
+    return WebViewBrowserCapabilities(
+      stopLoading: true,
+      pageZoom: true,
+      newWindowDelegate: newWindows,
+      windowCloseRequests: true,
+      fullscreenEvents: true,
+      processFailureEvents: true,
+      clearHistory: true,
+      viewportScreenshot: true,
+      archiveFormats: const {WebViewArchiveFormat.mhtml},
+      contextMenuControl: true,
+      audioMuting:
+          await _webviewController.browserFlag('supportsAudioMuting') ?? false,
+      printing: pdf, // Both operations require ICoreWebView2_16.
+      fullDocumentScreenshot: true,
+      screenshotRegion: true,
+      screenshotScale: true,
+      pdfExport: pdf,
+      pdfPageLayout: pdf,
+      navigationHistory: true,
+      historyNavigation: true,
+      findText: find,
+      findCaseSensitive: find,
+      findMatchCount: find,
+      popupWindowPolicies: const {
+        WebViewPopupWindowPolicy.platformDefault,
+        WebViewPopupWindowPolicy.deny,
+        WebViewPopupWindowPolicy.sameView,
+      },
+      limitation:
+          'Native text search requires a Runtime with the WebView2 Find API and always wraps around. Custom file selection and per-view autoplay gesture configuration are unavailable.',
+    );
+  }
+
+  FutureOr<void> Function(WebViewNewWindowRequest<PlatformWebViewController>)?
+  _newWindowDelegate;
+  VoidCallback? _onWindowCloseRequested;
+  bool _nativeFullscreen = false;
+
+  @override
+  bool get nativeNetworkBodies => true;
+  @override
+  Future<WebViewNetworkCapabilities> getNetworkCapabilities() async {
+    await _ensureInitialized();
+    return WebViewNetworkCapabilities(
+      contentRules: true,
+      resourceTypes: {
+        WebViewNetworkResourceType.document,
+        WebViewNetworkResourceType.image,
+        WebViewNetworkResourceType.styleSheet,
+        WebViewNetworkResourceType.script,
+        WebViewNetworkResourceType.font,
+        WebViewNetworkResourceType.media,
+        WebViewNetworkResourceType.raw,
+        WebViewNetworkResourceType.ping,
+        WebViewNetworkResourceType.other,
+      },
+      httpInterception: true,
+      customSchemes:
+          params.customSchemes.isEmpty ||
+          await _webviewController.supportsCustomSchemes(),
+      customSchemeFetch:
+          params.customSchemes.isEmpty ||
+          await _webviewController.supportsCustomSchemes(),
+      customSchemeRequestBodies: true,
+      requestBodies: true,
+      limitation:
+          'Custom schemes use scheme://host/path and must be declared before environment creation. WebView2 only exposes bodies that can be cloned within the 4 MiB limit. Main-frame status is unavailable. Responses accept files or bytes; native request interception does not guarantee coverage of service workers, WebSocket traffic or redirect chains.',
+    );
+  }
+
+  @override
+  Future<bool> configureContentRules(List<Map<String, Object?>> rules) async {
+    if (_isDisposed) return false;
+    await _ensureInitialized();
+    return await _webviewController.invokeBrowserOperation('setContentRules', {
+          'rules': rules,
+        }) ==
+        true;
+  }
+
+  @override
+  Future<bool> configureNetworkBridge(
+    Map<String, Object?> configuration,
+  ) async {
+    if (_isDisposed) return false;
+    await _ensureInitialized();
+    return await _webviewController.invokeBrowserOperation(
+          'configureNetworkBridge',
+          configuration,
+        ) ==
+        true;
+  }
+
+  @override
+  Future<PlatformWebViewController?> createRelatedController() =>
+      browserOperation<PlatformWebViewController?>(
+        'createRelatedController',
+        null,
+        () async {
+          if (_isDisposed) return null;
+          await _ensureInitialized();
+          final child = WindowsWebViewController(
+            params,
+            sharedProfileName: _webviewController.profileName,
+          );
+          try {
+            await child._ensureInitialized();
+            return child;
+          } catch (_) {
+            await child.closeWebViewSession();
+            rethrow;
+          }
+        },
+      );
+
+  @override
+  Future<bool> clearNavigationHistory() =>
+      browserOperation('clearNavigationHistory', false, () async {
+        if (_isDisposed) return false;
+        await _ensureInitialized();
+        return _webviewController.clearNavigationHistory();
+      });
+
+  @override
+  Future<void> setFullscreenDelegate(
+    WebViewFullscreenDelegate? delegate,
+  ) async {
+    await _ensureInitialized();
+    await updateFullscreenDelegate(delegate);
+    if (_nativeFullscreen && delegate != null) await notifyFullscreenEntered();
+  }
+
+  @override
+  Future<bool> exitFullscreen() async {
+    if (_isDisposed || !_nativeFullscreen) return false;
+    return exitDocumentFullscreen();
+  }
+
+  @override
+  Future<void> setOnProcessFailed(
+    FutureOr<void> Function(WebViewProcessFailure)? callback,
+  ) async {
+    await _ensureInitialized();
+    updateProcessFailureCallback(callback);
+  }
+
+  @override
+  Future<void> setNewWindowDelegate(
+    FutureOr<void> Function(WebViewNewWindowRequest<PlatformWebViewController>)?
+    delegate,
+  ) async {
+    await _ensureInitialized();
+    if (delegate != null && !await _webviewController.supportsNewWindows()) {
+      debugPrint(
+        'webview_all_windows: native child-window attachment requires a Runtime with profile APIs; the requested delegate was not installed.',
+      );
+      return;
+    }
+    final previous = _newWindowDelegate;
+    _newWindowDelegate = delegate;
+    try {
+      await _webviewController.setNewWindowDelegateEnabled(delegate != null);
+    } catch (error) {
+      _newWindowDelegate = previous;
+      debugPrint(
+        'webview_all_windows: new-window delegation is unavailable: $error',
+      );
+    }
+  }
+
+  @override
+  Future<void> setOnWindowCloseRequested(VoidCallback? callback) async {
+    await _ensureInitialized();
+    _onWindowCloseRequested = callback;
+  }
+
+  Future<void> _handleNewWindowRequest(Map<Object?, Object?> args) async {
+    final id = args['requestId']! as String;
+    final request = WebViewNewWindowRequest<PlatformWebViewController>(
+      url: (args['url'] as String?)?.isNotEmpty == true
+          ? Uri.tryParse(args['url']! as String)
+          : null,
+      isUserGesture: args['isUserGesture'] as bool?,
+      onCreateController: () async {
+        if (_isDisposed) return null;
+        final child = WindowsWebViewController(
+          params,
+          sharedProfileName: _webviewController.profileName,
+        );
+        try {
+          await child._ensureInitialized();
+        } catch (_) {
+          try {
+            await child.closeWebViewSession();
+          } catch (_) {}
+          rethrow;
+        }
+        return child;
+      },
+      onAttach: (child) async {
+        if (_isDisposed ||
+            child is! WindowsWebViewController ||
+            child == this ||
+            child._isDisposed) {
+          await _webviewController.attachNewWindow(id, null);
+          return false;
+        }
+        await child._ensureInitialized();
+        final accepted = await _webviewController.attachNewWindow(
+          id,
+          child._webviewController,
+        );
+        if (!accepted) {
+          debugPrint(
+            'webview_all_windows: child-window attachment was rejected; use a fresh controller with the same profile and privacy mode before the request expires.',
+          );
+        }
+        return accepted;
+      },
+      onReject: () async {
+        await _webviewController.attachNewWindow(id, null);
+      },
+    );
+    await dispatchWebViewNewWindowRequest(
+      _isDisposed ? null : _newWindowDelegate,
+      request,
+    );
+  }
+
+  @override
+  Future<bool> setAudioMuted(
+    bool muted,
+  ) => browserOperation('setAudioMuted', false, () async {
+    await _ensureInitialized();
+    final accepted =
+        await _webviewController.browserFlag('setAudioMuted', muted) ?? false;
+    if (!accepted) {
+      debugPrint(
+        'webview_all_windows: setAudioMuted is unavailable in this engine or the native view is closed.',
+      );
+    }
+    return accepted;
+  });
+
+  @override
+  Future<bool> setContextMenuEnabled(
+    bool enabled,
+  ) => browserOperation('setContextMenuEnabled', false, () async {
+    await _ensureInitialized();
+    final accepted =
+        await _webviewController.browserFlag(
+          'setContextMenuEnabled',
+          enabled,
+        ) ??
+        false;
+    if (!accepted) {
+      debugPrint(
+        'webview_all_windows: setContextMenuEnabled is unavailable in this engine or the native view is closed.',
+      );
+    }
+    return accepted;
+  });
+
+  @override
+  Future<Uint8List?> createArchive({required WebViewArchiveFormat format}) {
+    if (format != WebViewArchiveFormat.mhtml) {
+      return super.createArchive(format: format);
+    }
+    return capturePageData('Page archive', () async {
+      if (_isDisposed) return null;
+      await _ensureInitialized();
+      return _webviewController.captureArchive();
+    });
+  }
+
+  @override
+  Future<WebViewPrintJob?> printPage({String jobName = 'Web page'}) async {
+    if (_isDisposed) return null;
+    await _ensureInitialized();
+    return startNativePrint(
+      jobName,
+      (method, args) => _webviewController.invokeBrowserOperation(method, args),
+    );
+  }
+
+  @override
+  Future<Uint8List?> takeScreenshot({
+    WebViewScreenshotOptions options = const WebViewScreenshotOptions(),
+  }) => captureScreenshot(options, () async {
+    await _ensureInitialized();
+    return options.fullDocument
+        ? _webviewController.captureFullDocument()
+        : _webviewController.capturePage(pdf: false);
+  });
+
+  @override
+  Future<Uint8List?> createPdf({WebViewPdfOptions? options}) =>
+      capturePageData('createPdf', () async {
+        await _ensureInitialized();
+        if (options != null && !options.isValid) {
+          throw ArgumentError('Invalid PDF paper size or margins.');
+        }
+        return _webviewController.capturePage(
+          pdf: true,
+          options: options?.toMap(),
+        );
+      });
+
+  @override
+  Future<void> stopLoading() async {
+    await _ensureInitialized();
+    _cancelNavigationPolicy();
+    await _webviewController.stop();
+  }
+
+  @override
+  Future<WebViewNavigationHistory> getNavigationHistory() async {
+    await _ensureInitialized();
+    final data = await _webviewController.getNavigationHistoryData();
+    return WebViewNavigationHistory(
+      currentIndex: (data['currentIndex'] as num?)?.toInt() ?? -1,
+      items: (data['entries'] as List<Object?>? ?? []).whereType<Map>().map(
+        (entry) => WebViewHistoryItem(
+          url: entry['url'] as String,
+          title: entry['title'] as String?,
+          originalUrl: entry['userTypedURL'] as String?,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Future<bool> goToHistoryIndex(int index) async {
+    await _ensureInitialized();
+    final data = await _webviewController.getNavigationHistoryData();
+    final entries = data['entries'] as List<Object?>? ?? [];
+    if (index < 0 || index >= entries.length) return false;
+    if ((data['currentIndex'] as num?)?.toInt() == index) return true;
+    _cancelNavigationPolicy();
+    final entry = entries[index] as Map;
+    try {
+      return await _webviewController.navigateToHistoryEntry(
+        (entry['id'] as num).toInt(),
+      );
+    } on PlatformException catch (error) {
+      debugPrint(
+        'webview_all_windows: the history entry is no longer available: ${error.message}',
+      );
+      return false;
+    }
+  }
+
+  @override
+  Future<WebViewFindResult?> findText(
+    String text, {
+    bool forward = true,
+    bool caseSensitive = false,
+    bool wrapAround = true,
+  }) async {
+    await _ensureInitialized();
+    if (!wrapAround || !await _webviewController.supportsFind()) {
+      debugPrint(
+        'webview_all_windows: native text search requires a Runtime with the Find API and wrapAround: true; the requested search was skipped.',
+      );
+      return null;
+    }
+    if (text.isEmpty) {
+      await clearFindMatches();
+      return const WebViewFindResult(matchFound: false, matchCount: 0);
+    }
+    return serializeTextSearch(() async {
+      final result = await _webviewController.findText(
+        text,
+        forward,
+        caseSensitive,
+      );
+      return result == null ? null : WebViewFindResult.fromMap(result);
+    });
+  }
+
+  @override
+  Future<void> clearFindMatches() async {
+    await _ensureInitialized();
+    await serializeTextSearch(() => _webviewController.clearFindMatches());
+  }
+
+  @override
+  Future<void> setPopupPolicy(WebViewPopupWindowPolicy policy) async {
+    await _ensureInitialized();
+    await _webviewController.setPopupWindowPolicy(switch (policy) {
+      WebViewPopupWindowPolicy.deny =>
+        native_types.WebviewPopupWindowPolicy.deny,
+      WebViewPopupWindowPolicy.sameView =>
+        native_types.WebviewPopupWindowPolicy.sameWindow,
+      WebViewPopupWindowPolicy.platformDefault =>
+        switch (_windowsParams.popupWindowPolicy) {
+          WindowsPopupWindowPolicy.allow =>
+            native_types.WebviewPopupWindowPolicy.allow,
+          WindowsPopupWindowPolicy.deny =>
+            native_types.WebviewPopupWindowPolicy.deny,
+          WindowsPopupWindowPolicy.sameWindow =>
+            native_types.WebviewPopupWindowPolicy.sameWindow,
+        },
+    });
+  }
+
+  @override
+  String get resourceUrlScheme => 'https';
+  @override
+  bool get supportsStreamingResources => false;
+  @override
+  bool get nativeResourceBodies => true;
+
+  @override
+  Future<void> configureResourceBridge(
+    String channel,
+    String host,
+    bool enabled,
+  ) async {
+    _throwIfDisposed();
+    final timeoutMillis = resourceDelegateTimeout.inMilliseconds;
+    await _ensureInitialized();
+    await _webviewController.configureResources(
+      channel,
+      host,
+      enabled,
+      requestTimeoutMillis: timeoutMillis,
+    );
+  }
+
   /// Creates a [WindowsWebViewController].
-  WindowsWebViewController(PlatformWebViewControllerCreationParams params)
-    : _webviewController = native_webview.WebviewController(),
-      super.implementation(
-        params is WindowsWebViewControllerCreationParams
-            ? params
-            : WindowsWebViewControllerCreationParams.fromPlatformWebViewControllerCreationParams(
-                params,
-              ),
-      ) {
+  WindowsWebViewController(
+    PlatformWebViewControllerCreationParams params, {
+    String? sharedProfileName,
+  }) : _webviewController = native_webview.WebviewController(
+         customSchemes: params.customSchemes,
+         incognito: params.sessionMode != WebViewSessionMode.shared,
+         profileName:
+             sharedProfileName ??
+             params.profileName ??
+             (params.sessionMode == WebViewSessionMode.shared
+                 ? null
+                 : 'private_' +
+                       List.generate(
+                         16,
+                         (_) => Random.secure()
+                             .nextInt(256)
+                             .toRadixString(16)
+                             .padLeft(2, '0'),
+                       ).join()),
+       ),
+       super.implementation(
+         params is WindowsWebViewControllerCreationParams
+             ? params
+             : WindowsWebViewControllerCreationParams.fromPlatformWebViewControllerCreationParams(
+                 params,
+               ),
+       ) {
+    if (params.mediaPlaybackPolicy != null) {
+      debugPrint(
+        'webview_all_windows: per-view autoplay gesture configuration is unavailable; the engine retains its normal media playback policy.',
+      );
+    }
     final WeakReference<WindowsWebViewController> weakThis =
         WeakReference<WindowsWebViewController>(this);
     _setInitializationFuture(_initialize(weakThis));
     _finalizer.attach(this, _webviewController, detach: this);
   }
+
+  @override
+  Future<void> prepareSession() => _ensureInitialized();
+
+  @override
+  PlatformWebViewCookieManager createSessionCookieManager() =>
+      WindowsWebViewCookieManager.forController(_webviewController);
+
+  @override
+  PlatformWebViewDataManager createSessionDataManager() =>
+      WindowsWebViewDataManager.forController(_webviewController);
 
   static final Finalizer<native_webview.WebviewController> _finalizer =
       Finalizer<native_webview.WebviewController>((
@@ -221,17 +720,28 @@ class WindowsWebViewController extends PlatformWebViewController {
   final Map<String, String> _userScriptIds = <String, String>{};
   final Map<String, Completer<Object?>> _pendingAsyncJavaScriptInvocations =
       <String, Completer<Object?>>{};
-  final Map<String, String> _virtualHostMappings = <String, String>{};
+  final _localFolderMappings = <(String, String), _LocalFolderMapping>{};
   final List<StreamSubscription<dynamic>> _subscriptions =
       <StreamSubscription<dynamic>>[];
 
   Future<void>? _initializationFuture;
   Future<void>? _disposeFuture;
+  Completer<void> _navigationPolicyCancelled = Completer<void>();
+
+  void _cancelNavigationPolicy() {
+    if (!_navigationPolicyCancelled.isCompleted) {
+      _navigationPolicyCancelled.complete();
+    }
+    _navigationPolicyCancelled = Completer<void>();
+  }
+
   bool _isDisposed = false;
+  WebViewDownloadDelegate? _downloadDelegate;
+  int _downloadDelegateGeneration = 0;
+  final Map<String, WebViewDownloadDelegate> _downloadDelegates = {};
+  final Map<String, Completer<void>> _downloadDecisionCancellations = {};
   WindowsNavigationDelegate? _currentNavigationDelegate;
   Future<void> Function(bool enabled)? _navigationRequestListener;
-  final String _fileVirtualHost = _createWindowsVirtualHost('app-file');
-  final String _assetVirtualHost = _createWindowsVirtualHost('flutter-assets');
   String? _currentUrl;
   String? _pageStartedUrl;
   String? _title;
@@ -339,9 +849,16 @@ class WindowsWebViewController extends PlatformWebViewController {
 
   /// Initializes the shared WebView2 environment idempotently.
   ///
-  /// Equivalent options reuse the active environment. Conflicting options
-  /// fail without replacing it. Prefer this when multiple application
-  /// components may initialize WebView2 independently.
+  /// The environment is shared by WebViews attached to the same Flutter engine.
+  /// With all options null, reuses the active environment or waits for its
+  /// initialization, including custom options chosen by another component.
+  /// Creates an environment with platform defaults if none exists.
+  ///
+  /// Supplying any option, including an empty string, requests a complete
+  /// configuration, with omitted or empty options resolved to platform defaults.
+  /// Equivalent configurations reuse the environment; conflicting ones fail
+  /// without replacing it. Configure custom options before the first session
+  /// capability query, WebView, cookie operation, or website-data clearing operation.
   static Future<void> ensureEnvironment({
     String? userDataPath,
     String? browserExePath,
@@ -369,7 +886,8 @@ class WindowsWebViewController extends PlatformWebViewController {
       bool isUserInitiated,
       bool isRedirected,
     ) async {
-      return weakThis.target?._shouldNavigate(url) ?? false;
+      final approval = await weakThis.target?._approveNavigation(url);
+      return approval != null && !approval.isCompleted;
     });
     _webviewController.setJavaScriptDialogRequestedDelegate((
       String dialogType,
@@ -408,11 +926,75 @@ class WindowsWebViewController extends PlatformWebViewController {
     );
     _throwIfDisposed();
     _subscriptions.addAll(<StreamSubscription<dynamic>>[
+      _webviewController.containsFullScreenElementChanged.listen((active) {
+        final owner = weakThis.target;
+        if (owner == null || owner._isDisposed) return;
+        owner._nativeFullscreen = active;
+        unawaited(
+          active
+              ? owner.notifyFullscreenEntered()
+              : owner.notifyFullscreenExited(),
+        );
+      }),
+      _webviewController.processFailures.stream.listen((code) {
+        final owner = weakThis.target;
+        if (owner == null || owner._isDisposed) return;
+        final mainFrameLost = code == 0 || code == 1;
+        if (mainFrameLost) {
+          owner._nativeFullscreen = false;
+          owner._cancelPendingAsyncJavaScriptInvocations(
+            const JavaScriptExecutionException(
+              name: 'ProcessError',
+              message: 'The renderer process exited.',
+            ),
+          );
+        }
+        unawaited(
+          owner.notifyProcessFailed(
+            WebViewProcessFailure(
+              kind: switch (code) {
+                0 => WebViewProcessFailureKind.browserExited,
+                1 => WebViewProcessFailureKind.rendererExited,
+                2 => WebViewProcessFailureKind.rendererUnresponsive,
+                _ => WebViewProcessFailureKind.other,
+              },
+              recovery: code == 0
+                  ? WebViewProcessRecovery.recreate
+                  : code == 1
+                  ? WebViewProcessRecovery.reload
+                  : WebViewProcessRecovery.none,
+              nativeCode: code,
+              description: 'WebView2 reported process failure kind $code.',
+            ),
+          ),
+        );
+      }),
+      _webviewController.newWindowRequests.stream.listen((args) {
+        final owner = weakThis.target;
+        if (owner != null) unawaited(owner._handleNewWindowRequest(args));
+      }),
+      _webviewController.windowCloseRequests.stream.listen((_) {
+        final owner = weakThis.target;
+        if (owner == null || owner._isDisposed) return;
+        try {
+          owner._onWindowCloseRequested?.call();
+        } catch (error) {
+          debugPrint(
+            'webview_all_windows: window-close callback failed: $error',
+          );
+        }
+      }),
+      _webviewController.onDownloadEvent.listen((event) {
+        weakThis.target?._handleDownloadEvent(event);
+      }),
       _webviewController.url.listen((String url) {
         weakThis.target?._handleUrlChanged(url);
       }),
       _webviewController.title.listen((String title) {
-        weakThis.target?._title = title;
+        final target = weakThis.target;
+        if (target == null || target._isDisposed) return;
+        target._title = title;
+        target._currentNavigationDelegate?._onTitleChange?.call(title);
       }),
       _webviewController.historyChanged.listen((
         native_webview.HistoryChanged value,
@@ -449,13 +1031,10 @@ class WindowsWebViewController extends PlatformWebViewController {
       ) {
         weakThis.target?._handleRawWebResourceResponse(response);
       }),
-      _webviewController.onDownloadEvent.listen((
-        native_webview.WebviewDownloadEvent event,
+      _webviewController.webMessageWithSource.listen((
+        ({dynamic value, String? source}) event,
       ) {
-        weakThis.target?._handleDownloadEvent(event);
-      }),
-      _webviewController.webMessage.listen((dynamic message) {
-        weakThis.target?._handleWebMessage(message);
+        weakThis.target?._handleWebMessage(event.value, event.source);
       }),
     ]);
   }
@@ -465,6 +1044,156 @@ class WindowsWebViewController extends PlatformWebViewController {
     await _initializationFuture!;
     _throwIfDisposed();
     await _applySettings();
+  }
+
+  @override
+  Future<void> setDownloadDelegate(WebViewDownloadDelegate? delegate) async {
+    _throwIfDisposed();
+    await _ensureInitialized();
+    final previous = _downloadDelegate;
+    final generation = ++_downloadDelegateGeneration;
+    _downloadDelegate = delegate;
+    final weakThis = WeakReference<WindowsWebViewController>(this);
+    try {
+      await _webviewController.setDownloadRequestedDelegate(
+        delegate == null
+            ? null
+            : (arguments) =>
+                  weakThis.target?._handleDownloadRequest(arguments) ??
+                  Future<Map<String, Object?>>.value(
+                    const WebViewDownloadDecision.cancel().toMap(),
+                  ),
+      );
+      _throwIfDisposed();
+    } catch (_) {
+      if (!_isDisposed && generation == _downloadDelegateGeneration) {
+        _downloadDelegate = previous;
+      }
+      rethrow;
+    }
+  }
+
+  Future<Map<String, Object?>> _handleDownloadRequest(
+    Map<dynamic, dynamic> args,
+  ) async {
+    final delegate = _downloadDelegate;
+    final id = args['id'] as String?;
+    if (_isDisposed ||
+        delegate == null ||
+        id == null ||
+        _downloadDelegates.containsKey(id)) {
+      return const WebViewDownloadDecision.cancel().toMap();
+    }
+    String? text(String key) {
+      final value = args[key];
+      return value is String && value.isNotEmpty ? value : null;
+    }
+
+    final length = (args['contentLength'] as num?)?.toInt();
+    final request = WebViewDownloadRequest(
+      id: id,
+      url: text('url') ?? '',
+      suggestedFilename: text('suggestedFilename'),
+      mimeType: text('mimeType'),
+      contentDisposition: text('contentDisposition'),
+      contentLength: length != null && length >= 0 ? length : null,
+      supportedActions: WebViewDownloadAction.values.toSet(),
+    );
+    final cancelled = Completer<void>();
+    _downloadDelegates[id] = delegate;
+    _downloadDecisionCancellations[id] = cancelled;
+    try {
+      final decision = await delegate.decide(
+        request,
+        cancelled: cancelled.future,
+      );
+      if (_isDisposed || !_downloadDelegates.containsKey(id)) {
+        return const WebViewDownloadDecision.cancel().toMap();
+      }
+      if (decision.action == WebViewDownloadAction.saveToFile &&
+          !path.windows.isAbsolute(decision.path!)) {
+        throw ArgumentError.value(
+          decision.path,
+          'path',
+          'An absolute Windows file path is required.',
+        );
+      }
+      return decision.toMap();
+    } catch (error) {
+      if (cancelled.isCompleted) {
+        return const WebViewDownloadDecision.cancel().toMap();
+      }
+      return <String, Object?>{
+        'action': 'cancel',
+        'errorCode': 'download_decision_failed',
+        'description': error.toString(),
+      };
+    } finally {
+      _downloadDecisionCancellations.remove(id);
+    }
+  }
+
+  void _handleDownloadEvent(native_webview.WebviewDownloadEvent event) {
+    if (_isDisposed) return;
+    if (event.kind == native_types.WebviewDownloadEventKind.downloadStarted) {
+      // Observational only, with or without a download delegate.
+      _onDownloadStartCallback?.call(
+        WindowsDownloadStartRequest._fromNative(event),
+      );
+    }
+    if (!event.managed) return;
+    final delegate = _downloadDelegates[event.id] ?? _downloadDelegate;
+    if (delegate == null) return;
+    switch (event.kind) {
+      case native_types.WebviewDownloadEventKind.downloadStarted:
+        return;
+      case native_types.WebviewDownloadEventKind.downloadProgress:
+        delegate.notifyProgress(
+          WebViewDownloadProgress(
+            id: event.id,
+            bytesReceived: event.bytesReceived,
+            totalBytes: event.totalBytesToReceive >= 0
+                ? event.totalBytesToReceive
+                : null,
+          ),
+        );
+        return;
+      case native_types.WebviewDownloadEventKind.downloadCompleted:
+      case native_types.WebviewDownloadEventKind.downloadCancelled:
+      case native_types.WebviewDownloadEventKind.downloadFailed:
+      case native_types.WebviewDownloadEventKind.downloadHandedOff:
+        _downloadDelegates.remove(event.id);
+        final pending = _downloadDecisionCancellations.remove(event.id);
+        if (pending != null && !pending.isCompleted) pending.complete();
+        delegate.notifyResult(
+          WebViewDownloadResult(
+            id: event.id,
+            status: switch (event.kind) {
+              native_types.WebviewDownloadEventKind.downloadCompleted =>
+                WebViewDownloadStatus.completed,
+              native_types.WebviewDownloadEventKind.downloadCancelled =>
+                WebViewDownloadStatus.cancelled,
+              native_types.WebviewDownloadEventKind.downloadHandedOff =>
+                WebViewDownloadStatus.handedOff,
+              _ => WebViewDownloadStatus.failed,
+            },
+            path:
+                event.kind ==
+                        native_types
+                            .WebviewDownloadEventKind
+                            .downloadCompleted &&
+                    event.resultFilePath.isNotEmpty
+                ? event.resultFilePath
+                : null,
+            errorCode: event.errorCode?.isEmpty ?? true
+                ? null
+                : event.errorCode,
+            description: event.description?.isEmpty ?? true
+                ? null
+                : event.description,
+          ),
+        );
+    }
   }
 
   Future<void> _applySettings() async {
@@ -533,6 +1262,23 @@ class WindowsWebViewController extends PlatformWebViewController {
     }
 
     _isDisposed = true;
+    _newWindowDelegate = null;
+    _onWindowCloseRequested = null;
+    _cancelNavigationPolicy();
+    for (final entry in _downloadDelegates.entries.toList()) {
+      entry.value.notifyResult(
+        WebViewDownloadResult(
+          id: entry.key,
+          status: WebViewDownloadStatus.cancelled,
+        ),
+      );
+    }
+    _downloadDelegates.clear();
+    for (final pending in _downloadDecisionCancellations.values) {
+      if (!pending.isCompleted) pending.complete();
+    }
+    _downloadDecisionCancellations.clear();
+    _downloadDelegate = null;
     _cancelPendingAsyncJavaScriptInvocations(
       const JavaScriptExecutionException(
         name: 'AbortError',
@@ -552,6 +1298,12 @@ class WindowsWebViewController extends PlatformWebViewController {
   }
 
   Future<void> _dispose() async {
+    disposeBrowserLifecycleCallbacks();
+    disposeJavaScriptHandlers();
+    final networkDisposal = disposeNetworkBridges();
+    if (networkDisposal != null) await networkDisposal;
+    final resourceDisposal = disposeResourceBridge();
+    if (resourceDisposal != null) await resourceDisposal;
     // Initialization errors are reported by the operation that initialized the
     // controller. Disposal still has to release every resource created before
     // that failure, without reporting the same initialization error again.
@@ -597,7 +1349,7 @@ class WindowsWebViewController extends PlatformWebViewController {
     _javaScriptChannelParams.clear();
     _javaScriptChannelScriptIds.clear();
     _userScriptIds.clear();
-    _virtualHostMappings.clear();
+    _localFolderMappings.clear();
     _onConsoleMessageCallback = null;
     _onJavaScriptAlertDialogCallback = null;
     _onJavaScriptConfirmDialogCallback = null;
@@ -620,15 +1372,6 @@ class WindowsWebViewController extends PlatformWebViewController {
 
   Future<void> _openWebView2DownloadPage() {
     return native_webview.WebviewController.openWebView2DownloadPage();
-  }
-
-  void _handleDownloadEvent(native_webview.WebviewDownloadEvent event) {
-    if (event.kind != native_types.WebviewDownloadEventKind.downloadStarted) {
-      return;
-    }
-    _onDownloadStartCallback?.call(
-      WindowsDownloadStartRequest._fromNative(event),
-    );
   }
 
   void _handleUrlChanged(String url) {
@@ -765,7 +1508,7 @@ class WindowsWebViewController extends PlatformWebViewController {
     );
   }
 
-  void _handleWebMessage(dynamic message) {
+  void _handleWebMessage(dynamic message, String? source) {
     if (message is! Map) {
       return;
     }
@@ -779,7 +1522,13 @@ class WindowsWebViewController extends PlatformWebViewController {
             : _javaScriptChannelParams[channelName];
         if (params != null) {
           params.onMessageReceived(
-            JavaScriptMessage(message: '${message['message'] ?? ''}'),
+            JavaScriptMessage(
+              message: '${message['message'] ?? ''}',
+              sourceUrl: source,
+              // This WebMessageReceived event only reports the top-level
+              // document, even if WebView2 could not provide its URL.
+              isMainFrame: true,
+            ),
           );
         }
         break;
@@ -839,6 +1588,7 @@ class WindowsWebViewController extends PlatformWebViewController {
   }
 
   void _cancelPendingAsyncJavaScriptInvocations(Object error) {
+    cancelJavaScriptHandlerCalls();
     final List<Completer<Object?>> pending = _pendingAsyncJavaScriptInvocations
         .values
         .toList(growable: false);
@@ -1109,18 +1859,9 @@ class WindowsWebViewController extends PlatformWebViewController {
     }
 
     final String resolvedFilePath = file.resolveSymbolicLinksSync();
-    final folderPath = path.dirname(resolvedFilePath);
-    final fileName = path.basename(resolvedFilePath);
-    final url = Uri(
-      scheme: 'https',
-      host: _fileVirtualHost,
-      pathSegments: <String>[fileName],
-    ).toString();
-    if (!await _shouldNavigate(url)) {
-      return;
-    }
-    await _setVirtualHostMapping(_fileVirtualHost, folderPath);
-    await _webviewController.loadUrl(url);
+    await _loadLocalPage('app-file', path.dirname(resolvedFilePath), <String>[
+      path.basename(resolvedFilePath),
+    ]);
   }
 
   @override
@@ -1151,22 +1892,13 @@ class WindowsWebViewController extends PlatformWebViewController {
       );
     }
 
-    final url = Uri(
-      scheme: 'https',
-      host: _assetVirtualHost,
-      pathSegments: assetSegments,
-    ).toString();
-    if (!await _shouldNavigate(url)) {
-      return;
-    }
-    await _setVirtualHostMapping(_assetVirtualHost, resolvedRootPath);
-    await _webviewController.loadUrl(url);
+    await _loadLocalPage('flutter-assets', resolvedRootPath, assetSegments);
   }
 
   @override
   Future<void> loadHtmlString(String html, {String? baseUrl}) async {
     await _ensureInitialized();
-    await _clearManagedVirtualHostMappings();
+    _cancelNavigationPolicy();
     final content = baseUrl == null ? html : _injectBaseUrl(html, baseUrl);
     await _webviewController.loadStringContent(content);
   }
@@ -1180,13 +1912,14 @@ class WindowsWebViewController extends PlatformWebViewController {
       );
     }
 
-    if (!await _shouldNavigate(params.uri.toString())) {
+    final approval = await _approveNavigation(params.uri.toString());
+    if (approval == null || approval.isCompleted) {
       return;
     }
 
     await _webviewController.loadRequest(
       url: params.uri.toString(),
-      method: params.method.serialize(),
+      method: params.method.serialize().toUpperCase(),
       headers: _serializeRequestHeaders(params.headers),
       body: params.body,
     );
@@ -1213,18 +1946,21 @@ class WindowsWebViewController extends PlatformWebViewController {
   @override
   Future<void> goBack() async {
     await _ensureInitialized();
+    _cancelNavigationPolicy();
     await _webviewController.goBack();
   }
 
   @override
   Future<void> goForward() async {
     await _ensureInitialized();
+    _cancelNavigationPolicy();
     await _webviewController.goForward();
   }
 
   @override
   Future<void> reload() async {
     await _ensureInitialized();
+    _cancelNavigationPolicy();
     await _webviewController.reload();
   }
 
@@ -1302,6 +2038,7 @@ class WindowsWebViewController extends PlatformWebViewController {
 
   @override
   Future<Object?> callAsyncJavaScript(JavaScriptInvocationParams params) async {
+    if (!params.world.isPage) return invokeAsyncJavaScriptInWorld(params);
     await _ensureInitialized();
     final String identifier = _createWindowsVirtualHost(
       'async-${++_nextAsyncJavaScriptInvocationIdentifier}',
@@ -1343,21 +2080,46 @@ class WindowsWebViewController extends PlatformWebViewController {
   Future<void> closeOffscreenWebView() => dispose();
 
   @override
+  Future<WebViewJavaScriptCapabilities> getJavaScriptCapabilities({
+    WebViewJavaScriptWorld world = WebViewJavaScriptWorld.page,
+  }) async => const WebViewJavaScriptCapabilities(
+    supportsPromiseHandlers: true,
+    userScriptInjectionTimes: {
+      WebViewUserScriptInjectionTime.documentStart,
+      WebViewUserScriptInjectionTime.documentEnd,
+    },
+    supportsTrustedFrameInformation: true,
+    documentEndIsEmulated: true,
+    limitation:
+        'Windows supports main-document handlers. Isolated worlds and verified security origins are unavailable.',
+  );
+
+  @override
   Future<bool> isUserScriptInjectionSupported(
     WebViewUserScriptInjectionTime injectionTime,
   ) async {
     await _ensureInitialized();
-    return injectionTime == WebViewUserScriptInjectionTime.documentStart;
+    return true;
   }
 
   @override
   Future<String> addUserScript(WebViewUserScript userScript) async {
+    if (!userScript.world.isPage) {
+      throw UnsupportedError(
+        'Isolated user scripts are unavailable on this platform. Use tryAddUserScript to skip unsupported scripts with a warning.',
+      );
+    }
+
     await _ensureInitialized();
     final String identifier = 'webview_all_${++_nextUserScriptIdentifier}';
-    final String source = buildUserScriptSource(
+    final String scoped = buildUserScriptSource(
       userScript,
       platformHandlesMainFrameOnly: false,
     );
+    final String source =
+        userScript.injectionTime == WebViewUserScriptInjectionTime.documentEnd
+        ? buildDocumentEndScript(scoped)
+        : scoped;
     final String? nativeIdentifier = await _webviewController
         .addScriptToExecuteOnDocumentCreated(source);
     if (nativeIdentifier == null) {
@@ -1385,21 +2147,9 @@ class WindowsWebViewController extends PlatformWebViewController {
 
   @override
   Future<void> removeAllUserScripts() async {
-    await _ensureInitialized();
-    final List<MapEntry<String, String>> scripts = _userScriptIds.entries
-        .toList(growable: false);
-    _userScriptIds.clear();
-    for (int index = 0; index < scripts.length; index++) {
-      final MapEntry<String, String> script = scripts[index];
-      try {
-        await _webviewController.removeScriptToExecuteOnDocumentCreated(
-          script.value,
-        );
-      } catch (_) {
-        for (final MapEntry<String, String> remaining in scripts.skip(index)) {
-          _userScriptIds[remaining.key] = remaining.value;
-        }
-        rethrow;
+    for (final identifier in _userScriptIds.keys.toList()) {
+      if (!isJavaScriptBridgeScript(identifier)) {
+        await removeUserScript(identifier);
       }
     }
   }
@@ -1415,7 +2165,7 @@ class WindowsWebViewController extends PlatformWebViewController {
     return '''
 (()=>{
   const __identifier=${jsonEncode(identifier)};
-  const __arguments=${jsonEncode(params.arguments)};
+  const __arguments=JSON.parse(${jsonEncode(jsonEncode(params.arguments))});
   const __post=(payload)=>window.chrome.webview.postMessage(payload);
   const __postError=(error)=>__post({
     ${jsonEncode(_channelMessageType)}:${jsonEncode(_asyncJavaScriptMessageType)},
@@ -1774,21 +2524,44 @@ ${params.functionBody}
     }
 
     _scrollBridgeInstalled = true;
-    await _webviewController.addScriptToExecuteOnDocumentCreated('''
+    final script =
+        '''
       (function() {
         if (window.__flutterWindowsScrollHookInstalled) {
           return;
         }
         window.__flutterWindowsScrollHookInstalled = true;
-        window.addEventListener('scroll', function() {
+        let lastX = window.scrollX || window.pageXOffset || 0;
+        let lastY = window.scrollY || window.pageYOffset || 0;
+        function emitScroll() {
+          const x = window.scrollX || window.pageXOffset || 0;
+          const y = window.scrollY || window.pageYOffset || 0;
+          lastX = x;
+          lastY = y;
           window.chrome.webview.postMessage({
             "$_channelMessageType": "$_scrollMessageType",
-            "x": window.scrollX || window.pageXOffset || 0,
-            "y": window.scrollY || window.pageYOffset || 0
+            "x": x,
+            "y": y
           });
-        }, { passive: true });
+        }
+        function restoreScrollListener() {
+          // Reusing the callback also makes repeated attachment idempotent.
+          window.addEventListener('scroll', emitScroll, { passive: true });
+        }
+        restoreScrollListener();
+        // document.open() clears window listeners, but retains the Document
+        // and its observers. Only watch top-level document replacements.
+        new MutationObserver(function() {
+          restoreScrollListener();
+          if ((window.scrollX || window.pageXOffset || 0) !== lastX ||
+              (window.scrollY || window.pageYOffset || 0) !== lastY) {
+            emitScroll();
+          }
+        }).observe(document, { childList: true });
       })();
-      ''');
+      ''';
+    await _webviewController.addScriptToExecuteOnDocumentCreated(script);
+    await _executeScriptBestEffort('scroll position listener', script);
   }
 
   @override
@@ -1875,55 +2648,72 @@ ${params.functionBody}
     await _webviewController.setCacheDisabled(disabled);
   }
 
-  Future<void> _setVirtualHostMapping(String host, String folderPath) async {
+  Future<void> _loadLocalPage(
+    String hostPrefix,
+    String folderPath,
+    List<String> pathSegments,
+  ) async {
     final normalizedPath = path.normalize(folderPath);
-    if (_virtualHostMappings[host] == normalizedPath) {
+    // Each folder keeps its own origin for links and history entries during
+    // this WebView session, including after navigating to a remote page.
+    final key = (hostPrefix, normalizedPath);
+    final mapping =
+        _localFolderMappings[key] ??
+        _LocalFolderMapping(_createWindowsVirtualHost(hostPrefix));
+    final url = Uri(
+      scheme: 'https',
+      host: mapping.host,
+      pathSegments: pathSegments,
+    ).toString();
+    final approval = await _approveNavigation(url);
+    if (approval == null || approval.isCompleted) {
       return;
     }
 
-    if (_virtualHostMappings.containsKey(host)) {
-      await _webviewController.removeVirtualHostNameMapping(host);
-      _virtualHostMappings.remove(host);
+    // Cache a new mapping only after navigation is approved.
+    _localFolderMappings[key] = mapping;
+    final registration = mapping.registration ??= _webviewController
+        .addVirtualHostNameMapping(
+          mapping.host,
+          normalizedPath,
+          native_types.WebviewHostResourceAccessKind.deny,
+        );
+    try {
+      await registration;
+    } catch (_) {
+      if (identical(mapping.registration, registration)) {
+        mapping.registration = null;
+        _localFolderMappings.remove(key);
+      }
+      rethrow;
     }
-    await _webviewController.addVirtualHostNameMapping(
-      host,
-      normalizedPath,
-      native_types.WebviewHostResourceAccessKind.deny,
-    );
-    _virtualHostMappings[host] = normalizedPath;
-  }
-
-  Future<void> _clearManagedVirtualHostMappings() async {
-    for (final String host in _virtualHostMappings.keys.toList()) {
-      await _webviewController.removeVirtualHostNameMapping(host);
-      _virtualHostMappings.remove(host);
+    if (!approval.isCompleted) {
+      await _webviewController.loadUrl(url);
     }
   }
 
-  bool _isManagedVirtualHost(String url) {
-    final Uri? uri = Uri.tryParse(url);
-    return uri != null &&
-        (uri.host == _fileVirtualHost || uri.host == _assetVirtualHost);
-  }
-
-  Future<bool> _shouldNavigate(String url) async {
+  Future<Completer<void>?> _approveNavigation(String url) async {
+    _cancelNavigationPolicy();
+    final cancellation = _navigationPolicyCancelled;
     final callback = _currentNavigationDelegate?._onNavigationRequest;
     final bool shouldNavigate = callback == null
         ? true
-        : await _awaitPendingRequest<bool>(
-            () async {
-              final NavigationDecision decision = await callback(
-                NavigationRequest(url: url, isMainFrame: true),
-              );
-              return decision == NavigationDecision.navigate;
-            },
-            fallback: false,
-            requestName: 'navigation request',
-          );
-    if (shouldNavigate && !_isManagedVirtualHost(url)) {
-      await _clearManagedVirtualHostMappings();
-    }
-    return shouldNavigate;
+        : await Future.any<bool>([
+            cancellation.future.then((_) => false),
+            _awaitPendingRequest<bool>(
+              () async {
+                final NavigationDecision decision = await callback(
+                  NavigationRequest(url: url, isMainFrame: true),
+                );
+                return decision == NavigationDecision.navigate;
+              },
+              fallback: false,
+              requestName: 'navigation request',
+            ),
+          ]);
+    return shouldNavigate && !cancellation.isCompleted && !_isDisposed
+        ? cancellation
+        : null;
   }
 
   Future<void> _executeScriptBestEffort(String operation, String script) async {
@@ -2274,6 +3064,7 @@ class WindowsNavigationDelegate extends PlatformNavigationDelegate {
   SslAuthErrorCallback? _onSslAuthError;
   NavigationRequestCallback? _onNavigationRequest;
   UrlChangeCallback? _onUrlChange;
+  TitleChangeCallback? _onTitleChange;
   final Set<Future<void> Function(bool enabled)> _navigationRequestListeners =
       <Future<void> Function(bool enabled)>{};
 
@@ -2326,6 +3117,11 @@ class WindowsNavigationDelegate extends PlatformNavigationDelegate {
     WebResourceErrorCallback onWebResourceError,
   ) async {
     _onWebResourceError = onWebResourceError;
+  }
+
+  @override
+  Future<void> setOnTitleChange(TitleChangeCallback onTitleChange) async {
+    _onTitleChange = onTitleChange;
   }
 
   @override

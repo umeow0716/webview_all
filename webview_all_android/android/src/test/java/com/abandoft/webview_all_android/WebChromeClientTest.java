@@ -21,6 +21,7 @@ import android.webkit.GeolocationPermissions;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
@@ -31,6 +32,18 @@ import org.junit.Test;
 import org.mockito.ArgumentCaptor;
 
 public class WebChromeClientTest {
+  @Test
+  public void onReceivedTitle() {
+    final WebChromeClientProxyApi api = mock(WebChromeClientProxyApi.class);
+    when(api.getPigeonRegistrar()).thenReturn(new TestProxyApiRegistrar());
+    final WebChromeClientImpl client = new WebChromeClientImpl(api);
+    final WebView view = mock(WebView.class);
+    client.onReceivedTitle(view, "Changed");
+    verify(api).onReceivedTitle(eq(client), eq(view), eq("Changed"), any());
+    client.onReceivedTitle(view, null);
+    verify(api).onReceivedTitle(eq(client), eq(view), eq(""), any());
+  }
+
   @Test
   public void onProgressChanged() {
     final WebChromeClientProxyApi mockApi = mock(WebChromeClientProxyApi.class);
@@ -87,6 +100,12 @@ public class WebChromeClientTest {
         onCreateWindowWebViewClient.shouldOverrideUrlLoading(
             mockOnCreateWindowWebView, mockRequest));
     verify(mockWebView).loadUrl("https://www.google.com");
+
+    assertTrue(
+        onCreateWindowWebViewClient.onRenderProcessGone(
+            mockOnCreateWindowWebView, mock(RenderProcessGoneDetail.class)));
+    verify(mockOnCreateWindowWebView).destroy();
+    verify(mockWebView, never()).destroy();
   }
 
   @Test

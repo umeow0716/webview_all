@@ -89,6 +89,34 @@ open class ProxyAPIRegistrar: WebKitLibraryPigeonProxyApiRegistrar {
       }
     }
   }
+
+  /// KVO can arrive on a background thread. Check the engine state on the main thread before sending.
+  func dispatchNotificationToDart(
+    _ methodName: String,
+    send: @escaping (@escaping (Result<Void, PigeonError>) -> Void) -> Void
+  ) {
+    dispatchOnMainThread { onFailure in
+      guard !self.ignoreCallsToDart else { return }
+      send { result in
+        if case .failure(let error) = result { onFailure(methodName, error) }
+      }
+    }
+  }
+}
+
+extension WebKitLibraryPigeonProxyApiRegistrar {
+  /// Wraps an asynchronous reply without keeping a detached engine alive.
+  func replyWhileAttached<Value>(
+    _ completion: @escaping (Result<Value, Error>) -> Void
+  ) -> (Result<Value, Error>) -> Void {
+    return { [weak self] result in
+      guard let self, !self.ignoreCallsToDart else { return }
+      // Pigeon's codec uses an unowned registrar when encoding the reply.
+      withExtendedLifetime(self) {
+        completion(result)
+      }
+    }
+  }
 }
 
 /// Implementation of `WebKitLibraryPigeonProxyApiDelegate` that provides each ProxyApi delegate implementation.

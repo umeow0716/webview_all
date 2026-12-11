@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -43,6 +44,12 @@ void main() {
     android_webview.FlutterAssetManager? mockFlutterAssetManager,
     android_webview.JavaScriptChannel? mockJavaScriptChannel,
     android_webview.WebChromeClient Function({
+      void Function(
+        android_webview.WebChromeClient,
+        android_webview.WebView,
+        String,
+      )?
+      onReceivedTitle,
       void Function(
         android_webview.WebChromeClient,
         android_webview.WebView,
@@ -115,7 +122,8 @@ void main() {
     setWebAuthenticationSupport,
     void Function(
       String channelName,
-      void Function(android_webview.JavaScriptChannel, String) postMessage,
+      void Function(android_webview.JavaScriptChannel, String, String?, bool?)
+      postMessage,
     )?
     onJavaScriptChannelCreated,
   }) {
@@ -131,6 +139,12 @@ void main() {
             int,
           )?
           onProgressChanged,
+          void Function(
+            android_webview.WebChromeClient,
+            android_webview.WebView,
+            String,
+          )?
+          onReceivedTitle,
           Future<List<String>> Function(
             android_webview.WebChromeClient,
             android_webview.WebView,
@@ -187,6 +201,8 @@ void main() {
         }) => MockWebChromeClient();
     android_webview.PigeonOverrides.webView_new =
         ({
+          String? profileName,
+          List<String>? customSchemes,
           dynamic Function(
             android_webview.WebView,
             int left,
@@ -319,7 +335,12 @@ void main() {
     android_webview.PigeonOverrides.javaScriptChannel_new =
         ({
           required String channelName,
-          required void Function(android_webview.JavaScriptChannel, String)
+          required void Function(
+            android_webview.JavaScriptChannel,
+            String,
+            String?,
+            bool?,
+          )
           postMessage,
         }) {
           onJavaScriptChannelCreated?.call(channelName, postMessage);
@@ -349,6 +370,25 @@ void main() {
     android_webview.PigeonOverrides.pigeon_reset();
   });
 
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  const browserChannel = MethodChannel(
+    'com.abandoft.webview_all_android/browser',
+  );
+  const codec = StandardMethodCodec();
+
+  Future<void> reportRendererExit(int identifier) =>
+      messenger.handlePlatformMessage(
+        browserChannel.name,
+        codec.encodeMethodCall(
+          MethodCall('processFailed', {
+            'webViewId': identifier,
+            'didCrash': false,
+          }),
+        ),
+        (_) {},
+      );
+
   group('AndroidWebViewController', () {
     AndroidJavaScriptChannelParams
     createAndroidJavaScriptChannelParamsWithMocks({
@@ -358,7 +398,12 @@ void main() {
       android_webview.PigeonOverrides.javaScriptChannel_new =
           ({
             required String channelName,
-            required void Function(android_webview.JavaScriptChannel, String)
+            required void Function(
+              android_webview.JavaScriptChannel,
+              String,
+              String?,
+              bool?,
+            )
             postMessage,
           }) => mockJavaScriptChannel ?? MockJavaScriptChannel();
       return AndroidJavaScriptChannelParams(
@@ -946,6 +991,112 @@ void main() {
       verifyNever(mockWebView.setWebChromeClient(mockWebChromeClient));
     });
 
+    test(
+      'download delegate receives metadata and does not repeat the URL request',
+      () async {
+        android_webview.PigeonOverrides.downloadListener_new =
+            TestDownloadListener.new;
+        final webView = MockWebView();
+        final controller = createControllerWithMocks(mockWebView: webView);
+        final completion = Completer<WebViewDownloadResult>();
+        late WebViewDownloadRequest request;
+        await controller.setDownloadDelegate(
+          WebViewDownloadDelegate(
+            onDownloadRequest: (value) {
+              request = value;
+              return const WebViewDownloadDecision.handledExternally();
+            },
+            onDownloadResult: completion.complete,
+          ),
+        );
+        final listener =
+            verify(webView.setDownloadListener(captureAny)).captured.single
+                as android_webview.DownloadListener;
+        listener.onDownloadStart(
+          listener,
+          'https://example.test/report',
+          'UA',
+          "attachment; filename*=UTF-8''report%20one.txt",
+          'text/plain',
+          -1,
+        );
+        expect(
+          (await completion.future).status,
+          WebViewDownloadStatus.handedOff,
+        );
+        expect(request.suggestedFilename, 'report one.txt');
+        expect(request.contentDisposition, contains('filename*'));
+        expect(request.contentLength, isNull);
+        expect(request.userAgent, 'UA');
+        expect(request.supportedActions, {
+          WebViewDownloadAction.cancel,
+          WebViewDownloadAction.handledExternally,
+        });
+        verifyNever(webView.loadUrl(any, any));
+      },
+    );
+
+    test(
+      'unsupported download decisions fail without loading the URL',
+      () async {
+        android_webview.PigeonOverrides.downloadListener_new =
+            TestDownloadListener.new;
+        final webView = MockWebView();
+        final controller = createControllerWithMocks(mockWebView: webView);
+        final completion = Completer<WebViewDownloadResult>();
+        await controller.setDownloadDelegate(
+          WebViewDownloadDelegate(
+            onDownloadRequest: (_) =>
+                const WebViewDownloadDecision.platformDefault(),
+            onDownloadResult: completion.complete,
+          ),
+        );
+        final listener =
+            verify(webView.setDownloadListener(captureAny)).captured.single
+                as android_webview.DownloadListener;
+        listener.onDownloadStart(
+          listener,
+          'https://example.test/report',
+          '',
+          '',
+          '',
+          0,
+        );
+        expect((await completion.future).status, WebViewDownloadStatus.failed);
+        verifyNever(webView.loadUrl(any, any));
+      },
+    );
+
+    test('removing a download delegate cancels pending decisions', () async {
+      android_webview.PigeonOverrides.downloadListener_new =
+          TestDownloadListener.new;
+      final webView = MockWebView();
+      final controller = createControllerWithMocks(mockWebView: webView);
+      final decision = Completer<WebViewDownloadDecision>();
+      final result = Completer<WebViewDownloadResult>();
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (_) => decision.future,
+          onDownloadResult: result.complete,
+        ),
+      );
+      final listener =
+          verify(webView.setDownloadListener(captureAny)).captured.single
+              as android_webview.DownloadListener;
+      listener.onDownloadStart(
+        listener,
+        'https://example.test/file',
+        '',
+        '',
+        '',
+        1,
+      );
+      await controller.setDownloadDelegate(null);
+      expect((await result.future).status, WebViewDownloadStatus.cancelled);
+      verify(webView.setDownloadListener(null)).called(1);
+      decision.complete(const WebViewDownloadDecision.handledExternally());
+    });
+
     test('onProgress', () {
       android_webview.PigeonOverrides.webViewClient_new = TestWebViewClient.new;
       android_webview.PigeonOverrides.webChromeClient_new =
@@ -1010,6 +1161,7 @@ void main() {
         createWebChromeClient:
             ({
               dynamic onProgressChanged,
+              dynamic onReceivedTitle,
               Future<List<String>> Function(
                 android_webview.WebChromeClient,
                 android_webview.WebView webView,
@@ -1085,6 +1237,7 @@ void main() {
         createWebChromeClient:
             ({
               dynamic onProgressChanged,
+              dynamic onReceivedTitle,
               dynamic onShowFileChooser,
               void Function(
                 android_webview.WebChromeClient,
@@ -1149,44 +1302,40 @@ void main() {
       expect(testValue, 'changed');
     });
 
-    test('setCustomViewCallbacks', () async {
-      late final void Function(
-        android_webview.WebChromeClient instance,
-        android_webview.View view,
-        android_webview.CustomViewCallback callback,
-      )
-      onShowCustomViewHandle;
-      late final void Function(android_webview.WebChromeClient instance)
-      onHideCustomViewHandle;
-
-      final mockWebChromeClient = MockWebChromeClient();
-      final AndroidWebViewController controller = createControllerWithMocks(
+    (AndroidWebViewController, android_webview.WebChromeClient)
+    createControllerWithCustomView(MockWebView view) {
+      late final android_webview.WebChromeClient chromeClient;
+      final controller = createControllerWithMocks(
+        mockWebView: view,
         createWebChromeClient:
             ({
-              dynamic onProgressChanged,
-              dynamic onShowFileChooser,
-              dynamic onGeolocationPermissionsShowPrompt,
-              dynamic onGeolocationPermissionsHidePrompt,
-              dynamic onPermissionRequest,
-              dynamic onJsAlert,
-              dynamic onJsConfirm,
-              dynamic onJsPrompt,
-              void Function(
-                android_webview.WebChromeClient instance,
-                android_webview.View view,
-                android_webview.CustomViewCallback callback,
-              )?
+              onProgressChanged,
+              onReceivedTitle,
+              required onShowFileChooser,
+              onGeolocationPermissionsShowPrompt,
+              onGeolocationPermissionsHidePrompt,
+              onPermissionRequest,
+              onJsAlert,
+              required onJsConfirm,
+              onJsPrompt,
               onShowCustomView,
-              void Function(android_webview.WebChromeClient instance)?
               onHideCustomView,
-              dynamic onConsoleMessage,
-            }) {
-              onShowCustomViewHandle = onShowCustomView!;
-              onHideCustomViewHandle = onHideCustomView!;
-              return mockWebChromeClient;
-            },
+              onConsoleMessage,
+            }) =>
+                chromeClient = android_webview.WebChromeClient.pigeon_detached(
+                  onShowFileChooser: onShowFileChooser,
+                  onJsConfirm: onJsConfirm,
+                  onShowCustomView: onShowCustomView,
+                  onHideCustomView: onHideCustomView,
+                ),
       );
+      return (controller, chromeClient);
+    }
 
+    test('setCustomViewCallbacks', () async {
+      final (controller, chromeClient) = createControllerWithCustomView(
+        MockWebView(),
+      );
       final testView = android_webview.View.pigeon_detached();
       var showCustomViewCalled = false;
       var hideCustomViewCalled = false;
@@ -1201,17 +1350,91 @@ void main() {
         },
       );
 
-      onShowCustomViewHandle(
-        mockWebChromeClient,
+      chromeClient.onShowCustomView!(
+        chromeClient,
         testView,
         android_webview.CustomViewCallback.pigeon_detached(),
       );
 
       expect(showCustomViewCalled, true);
 
-      onHideCustomViewHandle(mockWebChromeClient);
+      chromeClient.onHideCustomView!(chromeClient);
       expect(hideCustomViewCalled, true);
+
+      WebViewFullscreenRequest? fullscreen;
+      var exited = 0;
+      await controller.setFullscreenDelegate(
+        WebViewFullscreenDelegate(
+          onEnter: (request) {
+            fullscreen = request;
+          },
+          onExit: () {
+            exited++;
+          },
+        ),
+      );
+      final nativeExit = _FullscreenExitCallback();
+      chromeClient.onShowCustomView!(chromeClient, testView, nativeExit);
+      expect(fullscreen?.content, isA<AndroidCustomViewWidget>());
+      expect(await fullscreen!.exit(), isTrue);
+      expect(await fullscreen!.exit(), isTrue);
+      expect(nativeExit.hidden, 1);
+      chromeClient.onHideCustomView!(chromeClient);
+      chromeClient.onHideCustomView!(chromeClient);
+      await Future<void>.delayed(Duration.zero);
+      expect(exited, 1);
+      expect(await controller.exitFullscreen(), isFalse);
     });
+
+    for (final unified in [true, false]) {
+      test('renderer exit is reported when the '
+          '${unified ? 'fullscreen delegate' : 'custom view callback'} '
+          'closes the session', () async {
+        final view = MockWebView();
+        final identifier = android_webview.PigeonInstanceManager.instance
+            .addDartCreatedInstance(view);
+        final (controller, chromeClient) = createControllerWithCustomView(view);
+        messenger.setMockMethodCallHandler(browserChannel, (_) async => true);
+        final callbacks = <String>[];
+        Future<void> closeFromFullscreen() {
+          callbacks.add('fullscreen');
+          return controller.closeWebViewSession();
+        }
+
+        if (unified) {
+          await controller.setFullscreenDelegate(
+            WebViewFullscreenDelegate(
+              onEnter: (_) {},
+              onExit: closeFromFullscreen,
+            ),
+          );
+        } else {
+          await controller.setCustomWidgetCallbacks(
+            onShowCustomWidget: (_, _) {},
+            onHideCustomWidget: () => unawaited(closeFromFullscreen()),
+          );
+        }
+        await controller.setOnProcessFailed((failure) async {
+          expect(failure.kind, WebViewProcessFailureKind.rendererExited);
+          callbacks.add('renderer');
+          await controller.closeWebViewSession();
+        });
+        final nativeExit = _FullscreenExitCallback();
+        chromeClient.onShowCustomView!(
+          chromeClient,
+          android_webview.View.pigeon_detached(),
+          nativeExit,
+        );
+
+        await reportRendererExit(
+          identifier,
+        ).timeout(const Duration(seconds: 1));
+        await reportRendererExit(identifier);
+        expect(callbacks, ['fullscreen', 'renderer']);
+        expect(nativeExit.hidden, 0);
+        verify(view.destroy()).called(1);
+      });
+    }
 
     test('setOnPlatformPermissionRequest', () async {
       late final void Function(
@@ -1225,6 +1448,7 @@ void main() {
         createWebChromeClient:
             ({
               dynamic onProgressChanged,
+              dynamic onReceivedTitle,
               dynamic onShowFileChooser,
               dynamic onGeolocationPermissionsShowPrompt,
               dynamic onGeolocationPermissionsHidePrompt,
@@ -1286,6 +1510,7 @@ void main() {
           createWebChromeClient:
               ({
                 dynamic onProgressChanged,
+                dynamic onReceivedTitle,
                 dynamic onShowFileChooser,
                 dynamic onGeolocationPermissionsShowPrompt,
                 dynamic onGeolocationPermissionsHidePrompt,
@@ -1346,6 +1571,7 @@ void main() {
           createWebChromeClient:
               ({
                 dynamic onProgressChanged,
+                dynamic onReceivedTitle,
                 dynamic onShowFileChooser,
                 dynamic onGeolocationPermissionsShowPrompt,
                 dynamic onGeolocationPermissionsHidePrompt,
@@ -1401,6 +1627,7 @@ void main() {
           createWebChromeClient:
               ({
                 dynamic onProgressChanged,
+                dynamic onReceivedTitle,
                 dynamic onShowFileChooser,
                 dynamic onGeolocationPermissionsShowPrompt,
                 dynamic onGeolocationPermissionsHidePrompt,
@@ -1459,6 +1686,7 @@ void main() {
           createWebChromeClient:
               ({
                 dynamic onProgressChanged,
+                dynamic onReceivedTitle,
                 dynamic onShowFileChooser,
                 dynamic onGeolocationPermissionsShowPrompt,
                 dynamic onGeolocationPermissionsHidePrompt,
@@ -1522,6 +1750,7 @@ void main() {
         createWebChromeClient:
             ({
               dynamic onProgressChanged,
+              dynamic onReceivedTitle,
               dynamic onShowFileChooser,
               dynamic onGeolocationPermissionsShowPrompt,
               dynamic onGeolocationPermissionsHidePrompt,
@@ -1723,14 +1952,21 @@ void main() {
 
     test('callAsyncJavaScript correlates a serialized result', () async {
       final MockWebView mockWebView = MockWebView();
-      void Function(android_webview.JavaScriptChannel, String)? postMessage;
+      void Function(android_webview.JavaScriptChannel, String, String?, bool?)?
+      postMessage;
       String? invocationScript;
       final AndroidWebViewController controller = createControllerWithMocks(
         mockWebView: mockWebView,
         onJavaScriptChannelCreated:
             (
               String channelName,
-              void Function(android_webview.JavaScriptChannel, String) callback,
+              void Function(
+                android_webview.JavaScriptChannel,
+                String,
+                String?,
+                bool?,
+              )
+              callback,
             ) {
               if (channelName == '__webview_all_async_javascript') {
                 postMessage = callback;
@@ -1760,6 +1996,8 @@ void main() {
           'success': true,
           'value': 'ignored',
         }),
+        null,
+        null,
       );
       postMessage!(
         MockJavaScriptChannel(),
@@ -1768,6 +2006,8 @@ void main() {
           'success': true,
           'value': 7,
         }),
+        'https://sender.example',
+        true,
       );
 
       await expectLater(result, completion(7));
@@ -1804,17 +2044,242 @@ void main() {
       verify(mockWebView.removeDocumentStartJavaScript(identifier)).called(1);
     });
 
+    test(
+      'renderer exit cancels ordinary and asynchronous JavaScript without an application callback',
+      () async {
+        final webView = MockWebView();
+        final bridgeReady = Completer<void>();
+        final nativeResult = Completer<String?>();
+        when(
+          webView.addJavaScriptChannel(any),
+        ).thenAnswer((_) => bridgeReady.future);
+        when(
+          webView.evaluateJavascript(any),
+        ).thenAnswer((_) => nativeResult.future);
+        final identifier = android_webview.PigeonInstanceManager.instance
+            .addDartCreatedInstance(webView);
+        final controller = createControllerWithMocks(mockWebView: webView);
+        final params = JavaScriptInvocationParams(functionBody: 'return 1;');
+        final result = controller.callAsyncJavaScript(params);
+        final aborted = isA<JavaScriptExecutionException>().having(
+          (error) => error.name,
+          'name',
+          'AbortError',
+        );
+        final assertion = expectLater(result, throwsA(aborted));
+        final ordinary = expectLater(
+          controller.runJavaScript('void 0;'),
+          throwsA(aborted),
+        );
+        final returningResult = expectLater(
+          controller.runJavaScriptReturningResult('1 + 1'),
+          throwsA(aborted),
+        );
+
+        await reportRendererExit(identifier);
+
+        await Future.wait([
+          assertion,
+          ordinary,
+          returningResult,
+        ]).timeout(const Duration(seconds: 1));
+        await expectLater(
+          controller.callAsyncJavaScript(params),
+          throwsA(aborted),
+        );
+        await expectLater(
+          controller.runJavaScript('void 1;'),
+          throwsA(aborted),
+        );
+        await expectLater(
+          controller.runJavaScriptReturningResult('2 + 2'),
+          throwsA(aborted),
+        );
+        await controller.closeOffscreenWebView();
+        bridgeReady.complete();
+        nativeResult.completeError(
+          StateError('The native evaluation was interrupted.'),
+        );
+        await Future<void>.delayed(Duration.zero);
+        verify(webView.evaluateJavascript('void 0;')).called(1);
+        verify(webView.evaluateJavascript('1 + 1')).called(1);
+        verifyNever(webView.evaluateJavascript(any));
+        verify(webView.destroy()).called(1);
+      },
+    );
+
+    for (final rendererExited in [true, false]) {
+      test('navigation waiting for the JavaScript bridge aborts when the '
+          '${rendererExited ? 'renderer exits' : 'session closes'}', () async {
+        final view = MockWebView();
+        final ready = Completer<void>();
+        when(view.addJavaScriptChannel(any)).thenAnswer((_) => ready.future);
+        final identifier = android_webview.PigeonInstanceManager.instance
+            .addDartCreatedInstance(view);
+        final controller = createControllerWithMocks(mockWebView: view);
+        final aborted = expectLater(
+          controller.loadRequest(
+            LoadRequestParams(uri: Uri.https('example.test', '/pending')),
+          ),
+          throwsA(
+            isA<JavaScriptExecutionException>().having(
+              (error) => error.name,
+              'name',
+              'AbortError',
+            ),
+          ),
+        );
+
+        try {
+          if (rendererExited) {
+            await reportRendererExit(identifier);
+          } else {
+            await controller.closeOffscreenWebView();
+          }
+          await aborted.timeout(const Duration(seconds: 1));
+        } finally {
+          ready.complete();
+          await controller.closeOffscreenWebView();
+        }
+        await Future<void>.delayed(Duration.zero);
+        verifyNever(view.loadUrl(any, any));
+      });
+    }
+
+    for (final source in [
+      'renderer exit',
+      'native resource closure',
+      'explicit session closure',
+    ]) {
+      test(
+        'resource cancellation can await session closure after $source',
+        () async {
+          const configChannel = MethodChannel(
+            'com.abandoft.webview_all/resources',
+          );
+          final view = MockWebView();
+          final identifier = android_webview.PigeonInstanceManager.instance
+              .addDartCreatedInstance(view);
+          final controller = createControllerWithMocks(mockWebView: view);
+          final closedFromCancellation = Completer<void>();
+          final stream = StreamController<List<int>>(
+            onCancel: () {
+              final closing = controller.closeWebViewSession().timeout(
+                const Duration(seconds: 1),
+              );
+              closedFromCancellation.complete(closing);
+              return closing;
+            },
+          );
+          addTearDown(() async {
+            await controller.closeWebViewSession();
+            await stream.close();
+          });
+          late String resourceChannel;
+          messenger.setMockMethodCallHandler(configChannel, (call) async {
+            final arguments = call.arguments as Map<Object?, Object?>;
+            resourceChannel = arguments['channel'] as String;
+            return null;
+          });
+          messenger.setMockMethodCallHandler(browserChannel, (_) async => true);
+          await controller.setResourceDelegate(
+            WebViewResourceDelegate(
+              onRequest: (_) => WebViewResourceResponse.stream(
+                stream.stream,
+                mimeType: 'application/octet-stream',
+              ),
+            ),
+          );
+          final uri = controller.getResourceUri('pending.bin')!;
+          Uri? uriDuringNotification;
+          WebViewProcessFailure? reportedFailure;
+          await controller.setOnProcessFailed((event) {
+            uriDuringNotification = controller.getResourceUri('pending.bin');
+            reportedFailure = event;
+          });
+          final opened = Completer<ByteData?>();
+          await messenger.handlePlatformMessage(
+            resourceChannel,
+            codec.encodeMethodCall(
+              MethodCall('open', {'id': 'one', 'uri': uri.toString()}),
+            ),
+            opened.complete,
+          );
+          final response =
+              codec.decodeEnvelope((await opened.future)!)
+                  as Map<Object?, Object?>;
+          expect(response['statusCode'], 200);
+
+          final eventDelivery = switch (source) {
+            'renderer exit' => reportRendererExit(identifier),
+            'native resource closure' => messenger.handlePlatformMessage(
+              resourceChannel,
+              codec.encodeMethodCall(const MethodCall('closed')),
+              (_) {},
+            ),
+            _ => controller.closeWebViewSession(),
+          };
+          await Future.wait<void>([
+            eventDelivery,
+            closedFromCancellation.future,
+          ]).timeout(const Duration(seconds: 2));
+          if (source == 'renderer exit') {
+            expect(
+              reportedFailure?.kind,
+              WebViewProcessFailureKind.rendererExited,
+            );
+            expect(uriDuringNotification, isNull);
+          }
+          verify(view.destroy()).called(1);
+        },
+      );
+    }
+
     test('closes an offscreen WebView exactly once', () async {
       final MockWebView mockWebView = MockWebView();
+      final MockWebSettings mockSettings = MockWebSettings();
       final AndroidWebViewController controller = createControllerWithMocks(
         mockWebView: mockWebView,
+        mockSettings: mockSettings,
       );
 
       await controller.closeOffscreenWebView();
       await controller.closeOffscreenWebView();
 
       verify(mockWebView.destroy()).called(1);
+      clearInteractions(mockWebView);
+      clearInteractions(mockSettings);
+      expect(await controller.setDomStorageEnabled(false), isFalse);
+      expect(await controller.setAlgorithmicDarkeningAllowed(true), isFalse);
+      expect(
+        await controller.setCacheMode(AndroidWebViewCacheMode.noCache),
+        isFalse,
+      );
+      verifyZeroInteractions(mockWebView);
+      verifyZeroInteractions(mockSettings);
     });
+
+    test(
+      'view settings stop if initialization finishes after closing',
+      () async {
+        final mockWebView = MockWebView();
+        final mockSettings = MockWebSettings();
+        final ready = Completer<String?>();
+        when(mockWebView.getUrl()).thenAnswer((_) => ready.future);
+        final controller = createControllerWithMocks(
+          mockWebView: mockWebView,
+          mockSettings: mockSettings,
+        );
+        final setting = controller.setDomStorageEnabled(false);
+        await Future<void>.delayed(Duration.zero);
+        verify(mockWebView.getUrl()).called(1);
+        await controller.closeOffscreenWebView();
+        clearInteractions(mockSettings);
+        ready.complete(null);
+        expect(await setting, isFalse);
+        verifyZeroInteractions(mockSettings);
+      },
+    );
 
     test('addJavaScriptChannel', () async {
       final mockWebView = MockWebView();
@@ -1826,6 +2291,83 @@ void main() {
       await controller.addJavaScriptChannel(paramsWithMock);
       verify(mockWebView.addJavaScriptChannel(any)).called(2);
     });
+
+    test('channel sender information comes from the native callback', () async {
+      late void Function(
+        android_webview.JavaScriptChannel,
+        String,
+        String?,
+        bool?,
+      )
+      postMessage;
+      final controller = createControllerWithMocks(
+        onJavaScriptChannelCreated: (String name, callback) {
+          if (name == 'Bridge') {
+            postMessage = callback;
+          }
+        },
+      );
+      final received = <JavaScriptMessage>[];
+      await controller.addJavaScriptChannel(
+        JavaScriptChannelParams(
+          name: 'Bridge',
+          onMessageReceived: received.add,
+        ),
+      );
+      const payload =
+          '{"sourceOrigin":"https://forged.example",'
+          '"sourceUrl":"https://forged.example/page","isMainFrame":true}';
+      for (final metadata in <(String?, bool?)>[
+        ('https://sender.example', false),
+        ('null', true),
+        (null, null),
+      ]) {
+        postMessage(MockJavaScriptChannel(), payload, metadata.$1, metadata.$2);
+      }
+
+      expect(received.map((message) => message.message), <String>[
+        payload,
+        payload,
+        payload,
+      ]);
+      expect(received.map((message) => message.sourceOrigin), <String?>[
+        'https://sender.example',
+        'null',
+        null,
+      ]);
+      expect(received.map((message) => message.isMainFrame), <bool?>[
+        false,
+        true,
+        null,
+      ]);
+      expect(received.every((message) => message.sourceUrl == null), isTrue);
+    });
+
+    test(
+      'replacing a channel waits for native removal before adding it',
+      () async {
+        final webView = MockWebView();
+        final controller = createControllerWithMocks(mockWebView: webView);
+        final params = createAndroidJavaScriptChannelParamsWithMocks(
+          name: 'test',
+        );
+        await controller.addJavaScriptChannel(params);
+        clearInteractions(webView);
+        final removal = Completer<void>();
+        when(
+          webView.removeJavaScriptChannel('test'),
+        ).thenAnswer((_) => removal.future);
+
+        final replacement = controller.addJavaScriptChannel(params);
+        await Future<void>.delayed(Duration.zero);
+        verify(webView.removeJavaScriptChannel('test')).called(1);
+        verifyNever(webView.addJavaScriptChannel(any));
+
+        removal.complete();
+        await replacement;
+        verify(webView.addJavaScriptChannel(any)).called(1);
+      },
+    );
 
     test('addJavaScriptChannel rejects an empty name', () async {
       final AndroidWebViewController controller = createControllerWithMocks();
@@ -2546,6 +3088,8 @@ void main() {
         android_webview.CustomViewCallback callback,
       )?
       onShowCustomViewCallback;
+      void Function(android_webview.WebChromeClient)? onHideCustomViewCallback;
+      final navigatorKey = GlobalKey<NavigatorState>();
 
       final android_webview.WebView mockWebView = MockWebView();
       android_webview.PigeonInstanceManager.instance.addDartCreatedInstance(
@@ -2556,6 +3100,7 @@ void main() {
         createWebChromeClient:
             ({
               dynamic onProgressChanged,
+              dynamic onReceivedTitle,
               dynamic onShowFileChooser,
               dynamic onGeolocationPermissionsShowPrompt,
               dynamic onGeolocationPermissionsHidePrompt,
@@ -2573,6 +3118,7 @@ void main() {
               dynamic onJsPrompt,
             }) {
               onShowCustomViewCallback = onShowCustomView;
+              onHideCustomViewCallback = onHideCustomView;
               return mockWebChromeClient;
             },
         mockWebView: mockWebView,
@@ -2601,6 +3147,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
+          navigatorKey: navigatorKey,
           home: Builder(
             builder: (BuildContext context) => webViewWidget.build(context),
           ),
@@ -2608,14 +3155,53 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      onShowCustomViewCallback!(
-        MockWebChromeClient(),
-        mockWebView,
-        android_webview.CustomViewCallback.pigeon_detached(),
-      );
+      final nativeExit = _FullscreenExitCallback();
+      onShowCustomViewCallback!(MockWebChromeClient(), mockWebView, nativeExit);
       await tester.pumpAndSettle();
 
       expect(find.byType(AndroidCustomViewWidget), findsOneWidget);
+      unawaited(
+        navigatorKey.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Text('Unrelated route')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      onHideCustomViewCallback!(mockWebChromeClient);
+      await tester.pumpAndSettle();
+      expect(find.text('Unrelated route'), findsOneWidget);
+      expect(find.byType(AndroidCustomViewWidget), findsNothing);
+      expect(nativeExit.hidden, 1);
+      navigatorKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      final backExit = _FullscreenExitCallback();
+      onShowCustomViewCallback!(mockWebChromeClient, mockWebView, backExit);
+      await tester.pumpAndSettle();
+      navigatorKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(backExit.hidden, 1);
+      onHideCustomViewCallback!(mockWebChromeClient);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navigatorKey,
+          home: Builder(builder: (context) => webViewWidget.build(context)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final remountedExit = _FullscreenExitCallback();
+      onShowCustomViewCallback!(
+        mockWebChromeClient,
+        mockWebView,
+        remountedExit,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(AndroidCustomViewWidget), findsOneWidget);
+      navigatorKey.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(remountedExit.hidden, 1);
+      onHideCustomViewCallback!(mockWebChromeClient);
     });
 
     testWidgets('PlatformView is recreated when the controller changes', (
@@ -2849,6 +3435,16 @@ void main() {
   });
 }
 
+class _FullscreenExitCallback extends android_webview.CustomViewCallback {
+  _FullscreenExitCallback() : super.pigeon_detached();
+  final _hidden = [0];
+  int get hidden => _hidden.single;
+  @override
+  Future<void> onCustomViewHidden() async {
+    _hidden[0]++;
+  }
+}
+
 class TestWebViewClient extends android_webview.WebViewClient {
   TestWebViewClient({
     super.onPageStarted,
@@ -2872,6 +3468,7 @@ class TestWebViewClient extends android_webview.WebViewClient {
 
 class TestWebChromeClient extends android_webview.WebChromeClient {
   TestWebChromeClient({
+    super.onReceivedTitle,
     super.onProgressChanged,
     required super.onShowFileChooser,
     super.onPermissionRequest,

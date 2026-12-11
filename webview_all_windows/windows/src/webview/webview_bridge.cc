@@ -10,8 +10,6 @@
 #include <optional>
 #include <string>
 
-#include "rendering/texture_bridge_gpu.h"
-
 namespace webview_all_windows {
 namespace {
 constexpr auto kEventType = "type";
@@ -107,21 +105,21 @@ WindowsRenderingError RenderingError(const std::string &code,
 WebviewBridge::WebviewBridge(flutter::BinaryMessenger *messenger,
                              flutter::TextureRegistrar *texture_registrar,
                              GraphicsContext *graphics_context,
-                             std::unique_ptr<Webview> webview)
-    : webview_(std::move(webview)), texture_registrar_(texture_registrar) {
+                             std::unique_ptr<Webview> webview,
+                             std::function<bool()> messenger_available)
+    : messenger_available_(std::move(messenger_available)),
+      webview_(std::move(webview)), texture_registrar_(texture_registrar) {
   texture_bridge_ =
-      std::make_unique<TextureBridgeGpu>(graphics_context, webview_->surface());
+      std::make_shared<TextureBridgeGpu>(graphics_context, webview_->surface());
   if (!texture_bridge_->IsValid()) {
     initialization_error_ = texture_bridge_->initialization_error();
     return;
   }
 
   flutter_texture_ =
-      std::make_unique<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
+      std::make_shared<flutter::TextureVariant>(flutter::GpuSurfaceTexture(
           kFlutterDesktopGpuSurfaceTypeDxgiSharedHandle,
-          [bridge = static_cast<TextureBridgeGpu *>(texture_bridge_.get())](
-              size_t width,
-              size_t height) -> const FlutterDesktopGpuSurfaceDescriptor * {
+          [bridge = texture_bridge_](size_t width, size_t height) {
             return bridge->GetSurfaceDescriptor(width, height);
           }));
 
@@ -134,8 +132,9 @@ WebviewBridge::WebviewBridge(flutter::BinaryMessenger *messenger,
     texture_bridge_.reset();
     return;
   }
-  texture_bridge_->SetOnFrameAvailable(
-      [this]() { texture_registrar_->MarkTextureFrameAvailable(texture_id_); });
+  texture_bridge_->SetOnFrameAvailable([texture_registrar, id = texture_id_]() {
+    texture_registrar->MarkTextureFrameAvailable(id);
+  });
 
   const std::string channel_name =
       std::string(kChannelPrefix) + "/" + std::to_string(texture_id_);
@@ -144,9 +143,10 @@ WebviewBridge::WebviewBridge(flutter::BinaryMessenger *messenger,
           messenger, channel_name,
           &flutter::StandardMethodCodec::GetInstance());
   method_channel_->SetMethodCallHandler(
-      [this](const flutter::MethodCall<flutter::EncodableValue> &call,
-             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
-                 result) {
+      [this, messenger](
+          const flutter::MethodCall<flutter::EncodableValue> &call,
+          std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+              result) {
         const auto *arguments = call.arguments() == nullptr
                                     ? nullptr
                                     : std::get_if<flutter::EncodableMap>(
@@ -177,40 +177,6 @@ WebviewBridge::WebviewBridge(flutter::BinaryMessenger *messenger,
           return;
         }
 
-        if (call.method_name() == "setSurfaceOffset") {
-          double x = 0.0;
-          double y = 0.0;
-          bool valid = false;
-          if (arguments != nullptr) {
-            const auto x_it = arguments->find(flutter::EncodableValue("x"));
-            const auto y_it = arguments->find(flutter::EncodableValue("y"));
-            if (x_it != arguments->end() && y_it != arguments->end()) {
-              const auto x_value = std::get_if<double>(&x_it->second);
-              const auto y_value = std::get_if<double>(&y_it->second);
-              if (x_value != nullptr && y_value != nullptr) {
-                x = *x_value;
-                y = *y_value;
-                valid = std::isfinite(x) && std::isfinite(y);
-              }
-            }
-          }
-          if (!valid) {
-            result->Error("invalid_surface_offset",
-                          "The WebView surface offset is invalid.");
-            return;
-          }
-          const HRESULT offset_result = webview_->SetSurfaceOffset(x, y);
-          if (SUCCEEDED(offset_result)) {
-            result->Success();
-          } else {
-            result->Error("webview_surface_offset_failed",
-                          "Updating the WebView2 surface offset failed.",
-                          flutter::EncodableValue(
-                              static_cast<int64_t>(offset_result)));
-          }
-          return;
-        }
-
         if (call.method_name() == "getWebResourceResponseContent") {
           int64_t capture_id = -1;
           if (arguments != nullptr) {
@@ -236,7 +202,9 @@ WebviewBridge::WebviewBridge(flutter::BinaryMessenger *messenger,
                   result.release());
           webview_->GetWebResourceResponseContent(
               static_cast<uint64_t>(capture_id),
-              [shared_result](bool success, std::vector<uint8_t> bytes) {
+              [shared_result, can_reply = messenger_available_](
+                  bool success, std::vector<uint8_t> bytes) {
+                if (!can_reply()) return;
                 if (!success) {
                   shared_result->Error(
                       "web_resource_content_unavailable",
@@ -248,7 +216,358 @@ WebviewBridge::WebviewBridge(flutter::BinaryMessenger *messenger,
           return;
         }
 
-        result->NotImplemented();
+        if (call.method_name() == "configureNetworkBridge" || call.method_name() == "setContentRules") {
+          const auto* args = call.arguments() ? std::get_if<flutter::EncodableMap>(call.arguments()) : nullptr;
+          if (!args) { result->Error("invalid_argument", "Native network configuration is required."); return; }
+          HRESULT hr = E_INVALIDARG;
+          if (call.method_name() == "configureNetworkBridge") {
+            hr = webview_->ConfigureNetworkBridge(
+                messenger, messenger_available_, *args);
+          } else {
+            auto it = args->find(flutter::EncodableValue("rules"));
+            const auto* rules = it == args->end() ? nullptr : std::get_if<flutter::EncodableList>(&it->second);
+            if (rules) hr = webview_->ConfigureContentRules(*rules);
+          }
+          if (FAILED(hr)) result->Error("network_configuration", "The Runtime rejected native network control.");
+          else result->Success(flutter::EncodableValue(true));
+          return;
+        }
+        if (call.method_name() == "clearNavigationHistory") {
+          auto reply = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(std::move(result));
+          webview_->CallBrowserProtocol("Page.resetNavigationHistory", "{}",
+              [reply, can_reply = messenger_available_](bool succeeded, const std::string& data) {
+                if (can_reply()) reply->Success(flutter::EncodableValue(succeeded && data.find("\"error\"") == std::string::npos));
+              });
+          return;
+        }
+        if (call.method_name() == "clearWebsiteData") {
+          int64_t kinds = -1;
+          if (call.arguments()) {
+            if (const auto *value = std::get_if<int32_t>(call.arguments()))
+              kinds = *value;
+            else if (const auto *value64 =
+                         std::get_if<int64_t>(call.arguments()))
+              kinds = *value64;
+          }
+          if (kinds < 0 || (kinds & ~0x15eLL) != 0) {
+            result->Error("invalid_argument",
+                          "Invalid website data categories.");
+            return;
+          }
+          auto reply =
+              std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(
+                  std::move(result));
+          webview_->ClearWebsiteData(
+              static_cast<uint64_t>(kinds),
+              [reply, can_reply = messenger_available_](
+                  bool supported, bool succeeded) {
+                if (!can_reply()) return;
+                if (supported && !succeeded)
+                  reply->Error("data_clearing_failed",
+                               "Clearing selected website data failed.");
+                else
+                  reply->Success(flutter::EncodableValue(supported));
+              });
+          return;
+        }
+        if (call.method_name() == "supportsNewWindows") {
+          result->Success(
+              flutter::EncodableValue(webview_->SupportsNewWindows()));
+          return;
+        }
+        if (call.method_name() == "setNewWindowDelegateEnabled") {
+          const auto *enabled =
+              call.arguments() ? std::get_if<bool>(call.arguments()) : nullptr;
+          if (!enabled) {
+            result->Error("invalid_argument", "A boolean is required.");
+            return;
+          }
+          webview_->SetNewWindowDelegateEnabled(*enabled);
+          result->Success();
+          return;
+        }
+        if (call.method_name() == "supportsPdf") {
+          result->Success(flutter::EncodableValue(webview_->SupportsPdf()));
+          return;
+        }
+        if (call.method_name() == "supportsAudioMuting") {
+          result->Success(flutter::EncodableValue(webview_->SupportsAudioMuting())); return;
+        }
+        if (call.method_name() == "setAudioMuted" || call.method_name() == "setContextMenuEnabled") {
+          auto* enabled = call.arguments() ? std::get_if<bool>(call.arguments()) : nullptr;
+          result->Success(flutter::EncodableValue(enabled && (call.method_name() == "setAudioMuted" ? webview_->SetAudioMuted(*enabled) : webview_->SetNativeContextMenus(*enabled)))); return;
+        }
+        if (call.method_name() == "createArchive") {
+          auto reply = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(std::move(result));
+          webview_->CallBrowserProtocol("Page.captureSnapshot", "{\"format\":\"mhtml\"}",
+            [reply, can_reply = messenger_available_](bool success, const std::string& data) {
+              if (!can_reply()) return;
+              if (success && !data.empty() && data.size() <= 64 * 1024 * 1024) reply->Success(flutter::EncodableValue(data));
+              else reply->Error("archive_failed", "The native MHTML export failed or exceeds the 64 MiB limit.");
+            });
+          return;
+        }
+        if (call.method_name() == "printPage") {
+          if (!webview_->ShowPrintUI()) result->Error("print_unavailable", "The WebView2 Runtime could not open its system print dialog.");
+          else result->Success(flutter::EncodableValue(flutter::EncodableMap{
+            {flutter::EncodableValue("state"), flutter::EncodableValue("presented")}}));
+          return;
+        }
+        if (call.method_name() == "captureLayoutMetrics" || call.method_name() == "captureFullDocument") {
+          std::string parameters = "{}";
+          if (call.method_name() == "captureFullDocument") {
+            const auto* values = call.arguments() ? std::get_if<flutter::EncodableMap>(call.arguments()) : nullptr;
+            const auto number = [values](const char* key) {
+              if (values) {
+                const auto found = values->find(flutter::EncodableValue(key));
+                if (found != values->end()) {
+                  if (const auto* v = std::get_if<double>(&found->second)) return *v;
+                  if (const auto* v = std::get_if<int32_t>(&found->second)) return static_cast<double>(*v);
+                  if (const auto* v = std::get_if<int64_t>(&found->second)) return static_cast<double>(*v);
+                }
+              }
+              return std::numeric_limits<double>::quiet_NaN();
+            };
+            const double width = std::ceil(number("width"));
+            const double height = std::ceil(number("height"));
+            if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0 || width * height > 16 * 1024 * 1024) {
+              result->Error("invalid_argument", "The document must fit within the 16 Mi pixel screenshot limit."); return;
+            }
+            parameters = "{\"format\":\"png\",\"fromSurface\":true,\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":" +
+              std::to_string(static_cast<int64_t>(width)) + ",\"height\":" + std::to_string(static_cast<int64_t>(height)) + ",\"scale\":1}}";
+          }
+          auto reply = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(std::move(result));
+          webview_->CallBrowserProtocol(call.method_name() == "captureLayoutMetrics" ? "Page.getLayoutMetrics" : "Page.captureScreenshot",
+            parameters, [reply, can_reply = messenger_available_](bool success, const std::string& data) {
+              if (!can_reply()) return;
+              if (!success || data.size() > 90 * 1024 * 1024) reply->Error("capture_failed", "Native full-document capture failed or exceeded its output limit.");
+              else reply->Success(flutter::EncodableValue(data));
+            }); return;
+        }
+        if (call.method_name() == "takeScreenshot" ||
+            call.method_name() == "createPdf") {
+          std::optional<Webview::PdfOptions> options;
+          if (call.method_name() == "createPdf" && call.arguments() &&
+              !std::holds_alternative<std::monostate>(*call.arguments())) {
+            const auto* values = std::get_if<flutter::EncodableMap>(call.arguments());
+            auto number = [values](const char* name) {
+              if (!values) return std::numeric_limits<double>::quiet_NaN();
+              auto it = values->find(flutter::EncodableValue(name));
+              if (it == values->end()) return std::numeric_limits<double>::quiet_NaN();
+              if (auto v = std::get_if<double>(&it->second)) return *v;
+              return std::numeric_limits<double>::quiet_NaN();
+            };
+            bool landscape = false;
+            if (values) {
+              auto it = values->find(flutter::EncodableValue("landscape"));
+              if (it != values->end()) if (auto v = std::get_if<bool>(&it->second)) landscape = *v;
+            }
+            Webview::PdfOptions parsed{number("paperWidth"), number("paperHeight"), number("marginTop"), number("marginBottom"), number("marginLeft"), number("marginRight"), landscape};
+            bool valid = true;
+            for (double v : {parsed.width, parsed.height, parsed.top, parsed.bottom, parsed.left, parsed.right}) valid &= std::isfinite(v) && v >= 0 && v <= 14400;
+            const double width = landscape ? parsed.height : parsed.width;
+            const double height = landscape ? parsed.width : parsed.height;
+            if (!valid || width <= parsed.left + parsed.right || height <= parsed.top + parsed.bottom) {
+              result->Error("invalid_argument", "Invalid PDF paper size or margins."); return;
+            }
+            options = parsed;
+          }
+          auto reply =
+              std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(
+                  std::move(result));
+          webview_->CapturePage(
+              call.method_name() == "createPdf",
+              [reply, can_reply = messenger_available_](
+                  std::vector<uint8_t> bytes, const std::string &error) {
+                if (!can_reply()) return;
+                if (error.empty())
+                  reply->Success(flutter::EncodableValue(std::move(bytes)));
+                else
+                  reply->Error("capture_failed", error);
+              }, options);
+          return;
+        }
+        if (call.method_name() == "supportsFind") {
+          result->Success(flutter::EncodableValue(webview_->SupportsFind()));
+          return;
+        }
+        if (call.method_name() == "queryOriginData" || call.method_name() == "clearOriginData") {
+          const auto* parameters = call.arguments() ? std::get_if<std::string>(call.arguments()) : nullptr;
+          if (!parameters || parameters->size() > 8192) {
+            result->Error("invalid_argument", "Origin storage parameters are required."); return;
+          }
+          auto reply = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(std::move(result));
+          webview_->CallBrowserProtocol(call.method_name() == "queryOriginData" ? "Storage.getUsageAndQuota" : "Storage.clearDataForOrigin", *parameters,
+            [reply, can_reply = messenger_available_](bool success, const std::string& data) {
+              if (!can_reply()) return;
+              if (success) reply->Success(flutter::EncodableValue(data));
+              else reply->Error("website_data_error", "The Runtime could not access the requested origin storage.");
+            });
+          return;
+        }
+        if (call.method_name() == "clearFindMatches") {
+          webview_->ClearFind();
+          result->Success();
+          return;
+        }
+        if (call.method_name() == "getNavigationHistory" ||
+            call.method_name() == "navigateToHistoryEntry") {
+          const bool navigate = call.method_name() == "navigateToHistoryEntry";
+          int64_t entry = -1;
+          if (navigate) {
+            if (call.arguments()) {
+              if (const auto *int32_value =
+                      std::get_if<int32_t>(call.arguments()))
+                entry = *int32_value;
+              else if (const auto *int64_value =
+                           std::get_if<int64_t>(call.arguments()))
+                entry = *int64_value;
+            }
+            if (entry < 0) {
+              result->Error("invalid_argument",
+                            "A native history entry id is required.");
+              return;
+            }
+          }
+          auto reply =
+              std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(
+                  std::move(result));
+          auto completion = [reply, navigate, can_reply = messenger_available_](
+                                bool success, const std::string &data) {
+            if (!can_reply()) return;
+            if (!success)
+              reply->Error("browser_operation_failed",
+                           "The native history operation failed.");
+            else if (navigate)
+              reply->Success(flutter::EncodableValue(true));
+            else
+              reply->Success(flutter::EncodableValue(data));
+          };
+          if (navigate)
+            webview_->NavigateToHistoryEntry(entry, std::move(completion));
+          else
+            webview_->CallBrowserProtocol("Page.getNavigationHistory", "{}",
+                                          std::move(completion));
+          return;
+        }
+        if (call.method_name() == "findText") {
+          const auto *args =
+              call.arguments()
+                  ? std::get_if<flutter::EncodableMap>(call.arguments())
+                  : nullptr;
+          if (!args) {
+            result->Error("invalid_argument",
+                          "Text search options are required.");
+            return;
+          }
+          const auto text = args->find(flutter::EncodableValue("text"));
+          const auto forward = args->find(flutter::EncodableValue("forward"));
+          const auto sensitive =
+              args->find(flutter::EncodableValue("caseSensitive"));
+          if (text == args->end() ||
+              !std::holds_alternative<std::string>(text->second) ||
+              forward == args->end() ||
+              !std::holds_alternative<bool>(forward->second) ||
+              sensitive == args->end() ||
+              !std::holds_alternative<bool>(sensitive->second)) {
+            result->Error("invalid_argument", "Invalid text search options.");
+            return;
+          }
+          auto reply =
+              std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(
+                  std::move(result));
+          webview_->FindText(
+              std::get<std::string>(text->second),
+              std::get<bool>(forward->second),
+              std::get<bool>(sensitive->second),
+              [reply, can_reply = messenger_available_](
+                  bool available, int count, int active) {
+                if (!can_reply()) return;
+                if (!available) {
+                  reply->Success();
+                  return;
+                }
+                flutter::EncodableMap data{{"matchFound", count > 0},
+                                           {"matchCount", count}};
+                if (active >= 0)
+                  data[flutter::EncodableValue("activeMatchIndex")] =
+                      flutter::EncodableValue(active);
+                reply->Success(flutter::EncodableValue(data));
+              });
+          return;
+        }
+        if (call.method_name() == "configureResources") {
+          const auto *args =
+              call.arguments()
+                  ? std::get_if<flutter::EncodableMap>(call.arguments())
+                  : nullptr;
+          if (!args) {
+            result->Error("invalid_argument",
+                          "Expected resource configuration.");
+            return;
+          }
+          const auto name = args->find(flutter::EncodableValue("channel"));
+          const auto host = args->find(flutter::EncodableValue("host"));
+          const auto enabled = args->find(flutter::EncodableValue("enabled"));
+          if (name == args->end() || host == args->end() ||
+              enabled == args->end() ||
+              !std::holds_alternative<std::string>(name->second) ||
+              !std::holds_alternative<std::string>(host->second) ||
+              !std::holds_alternative<bool>(enabled->second)) {
+            result->Error("invalid_argument",
+                          "Invalid resource configuration.");
+            return;
+          }
+          int64_t timeout_millis = 30000;
+          const auto timeout =
+              args->find(flutter::EncodableValue("requestTimeoutMillis"));
+          if (timeout != args->end()) {
+            if (const auto *value32 = std::get_if<int32_t>(&timeout->second)) {
+              timeout_millis = *value32;
+            } else if (const auto *value64 =
+                           std::get_if<int64_t>(&timeout->second)) {
+              timeout_millis = *value64;
+            } else {
+              timeout_millis = 0;
+            }
+          }
+          if (timeout_millis < 1 || timeout_millis > 300000) {
+            result->Error("invalid_argument",
+                          "Invalid resource request timeout.");
+            return;
+          }
+          const HRESULT hr = webview_->ConfigureResources(
+              messenger, messenger_available_,
+              std::get<std::string>(name->second),
+              std::get<std::string>(host->second),
+              std::get<bool>(enabled->second), static_cast<UINT>(timeout_millis));
+          if (FAILED(hr))
+            result->Error("resource_configuration_failed",
+                          "The resource handler could not be configured.");
+          else
+            result->Success();
+          return;
+        }
+        if (call.method_name() != "setDownloadDelegateEnabled") {
+          result->NotImplemented();
+          return;
+        }
+        const auto enabled = call.arguments() == nullptr
+                                 ? nullptr
+                                 : std::get_if<bool>(call.arguments());
+        if (enabled == nullptr) {
+          result->Error("invalid_argument",
+                        "Expected a download delegate flag.");
+          return;
+        }
+        const HRESULT hr = webview_->SetDownloadDelegateEnabled(*enabled);
+        if (FAILED(hr)) {
+          result->Error(
+              hr == E_NOINTERFACE ? "not_supported" : "method_failed",
+              "The native download delegate could not be configured.");
+        } else {
+          result->Success();
+        }
       });
 
   const std::string event_channel_name = channel_name + "/events";
@@ -275,6 +594,15 @@ WebviewBridge::WebviewBridge(flutter::BinaryMessenger *messenger,
 }
 
 WebviewBridge::~WebviewBridge() {
+  // During engine shutdown Flutter discards the handlers with its dispatcher.
+  if (messenger_available_()) {
+    if (method_channel_) {
+      method_channel_->SetMethodCallHandler(nullptr);
+    }
+    if (event_channel_) {
+      event_channel_->SetStreamHandler(nullptr);
+    }
+  }
   event_sink_.reset();
   event_channel_.reset();
   method_channel_.reset();
@@ -282,15 +610,31 @@ WebviewBridge::~WebviewBridge() {
     texture_bridge_->Stop();
   }
   if (texture_id_ >= 0) {
-    texture_registrar_->UnregisterTexture(texture_id_);
-    texture_id_ = -1;
+    // The raster thread may still use the texture and its surface callback.
+    texture_registrar_->UnregisterTexture(
+        texture_id_, [texture = std::move(flutter_texture_)] {});
   }
-  flutter_texture_.reset();
-  texture_bridge_.reset();
   webview_.reset();
 }
 
 void WebviewBridge::RegisterEventHandlers() {
+  webview_->OnNewWindowRequested(
+      [this](const std::string &id, const std::string &url, bool gesture) {
+        EmitEvent(flutter::EncodableValue(flutter::EncodableMap{
+            {flutter::EncodableValue(kEventType),
+             flutter::EncodableValue("newWindowRequested")},
+            {flutter::EncodableValue(kEventValue),
+             flutter::EncodableValue(flutter::EncodableMap{
+                 {"requestId", id}, {"url", url}, {"isUserGesture", gesture}})},
+        }));
+      });
+  webview_->OnWindowCloseRequested([this]() {
+    EmitEvent(flutter::EncodableValue(flutter::EncodableMap{
+        {flutter::EncodableValue(kEventType),
+         flutter::EncodableValue("windowCloseRequested")},
+    }));
+  });
+
   webview_->OnUrlChanged([this](const std::string &url) {
     const auto event = flutter::EncodableValue(flutter::EncodableMap{
         {flutter::EncodableValue(kEventType),
@@ -418,9 +762,23 @@ void WebviewBridge::RegisterEventHandlers() {
              {flutter::EncodableValue("totalBytesToReceive"),
               flutter::EncodableValue(
                   webviewDownloadEvent.totalBytesToReceive)},
+             {flutter::EncodableValue("id"),
+              flutter::EncodableValue(webviewDownloadEvent.id)},
+             {flutter::EncodableValue("errorCode"),
+              flutter::EncodableValue(webviewDownloadEvent.error_code)},
+             {flutter::EncodableValue("description"),
+              flutter::EncodableValue(webviewDownloadEvent.description)},
+             {flutter::EncodableValue("managed"),
+              flutter::EncodableValue(webviewDownloadEvent.managed)},
          })}});
     EmitEvent(event);
   });
+
+  webview_->OnDownloadRequested(
+      [this](const WebviewDownloadRequest &request,
+             Webview::DownloadRequestedCompleter completer) {
+        OnDownloadRequested(request, std::move(completer));
+      });
 
   webview_->OnHistoryChanged([this](WebviewHistoryChanged historyChanged) {
     const auto event = flutter::EncodableValue(flutter::EncodableMap{
@@ -465,12 +823,17 @@ void WebviewBridge::RegisterEventHandlers() {
     EmitEvent(event);
   });
 
-  webview_->OnWebMessageReceived([this](const std::string &message) {
-    const auto event = flutter::EncodableValue(
-        flutter::EncodableMap{{flutter::EncodableValue(kEventType),
-                               flutter::EncodableValue("webMessageReceived")},
-                              {flutter::EncodableValue(kEventValue), message}});
-    EmitEvent(event);
+  webview_->OnWebMessageReceived([this](const std::string &message,
+                                      const std::string &source) {
+    flutter::EncodableMap event_map{
+        {flutter::EncodableValue(kEventType),
+         flutter::EncodableValue("webMessageReceived")},
+        {flutter::EncodableValue(kEventValue), message}};
+    if (!source.empty()) {
+      event_map[flutter::EncodableValue("source")] =
+          flutter::EncodableValue(source);
+    }
+    EmitEvent(flutter::EncodableValue(event_map));
   });
 
   webview_->OnFocusChanged([this](bool focused) {
@@ -526,15 +889,6 @@ void WebviewBridge::RegisterEventHandlers() {
         OnJavaScriptDialogRequested(request, completer);
       });
 
-  webview_->OnProcessFailed([this](COREWEBVIEW2_PROCESS_FAILED_KIND kind) {
-    EmitEvent(flutter::EncodableValue(flutter::EncodableMap{
-        {flutter::EncodableValue(kEventType),
-         flutter::EncodableValue("processFailed")},
-        {flutter::EncodableValue(kEventValue),
-         flutter::EncodableValue(static_cast<int>(kind))},
-    }));
-  });
-
   webview_->OnContainsFullScreenElementChanged(
       [this](bool contains_fullscreen_element) {
         const auto event = flutter::EncodableValue(flutter::EncodableMap{
@@ -544,6 +898,59 @@ void WebviewBridge::RegisterEventHandlers() {
              contains_fullscreen_element}});
         EmitEvent(event);
       });
+  webview_->OnProcessFailed([this](int kind) {
+    EmitEvent(flutter::EncodableValue(flutter::EncodableMap{
+        {flutter::EncodableValue(kEventType), flutter::EncodableValue("processFailed")},
+        {flutter::EncodableValue(kEventValue), flutter::EncodableValue(kind)}}));
+  });
+}
+
+void WebviewBridge::OnDownloadRequested(
+    const WebviewDownloadRequest &request,
+    Webview::DownloadRequestedCompleter completer) {
+  auto arguments =
+      std::make_unique<flutter::EncodableValue>(flutter::EncodableMap{
+          {"id", request.id},
+          {"url", request.url},
+          {"suggestedFilename", request.suggested_filename},
+          {"mimeType", request.mime_type},
+          {"contentDisposition", request.content_disposition},
+          {"contentLength", request.content_length},
+      });
+  method_channel_->InvokeMethod(
+      "downloadRequested", std::move(arguments),
+      std::make_unique<flutter::MethodResultFunctions<flutter::EncodableValue>>(
+          [completer](const flutter::EncodableValue *value) {
+            WebviewDownloadDecision decision;
+            const auto map = value == nullptr
+                                 ? nullptr
+                                 : std::get_if<flutter::EncodableMap>(value);
+            if (map == nullptr) {
+              decision.error_code = "invalid_download_decision";
+              completer(decision);
+              return;
+            }
+            const auto read = [map](const char *key) {
+              const auto found = map->find(flutter::EncodableValue(key));
+              if (found == map->end())
+                return std::string();
+              const auto text = std::get_if<std::string>(&found->second);
+              return text ? *text : std::string();
+            };
+            decision.action = read("action");
+            decision.path = read("path");
+            decision.error_code = read("errorCode");
+            decision.description = read("description");
+            completer(decision);
+          },
+          [completer](const std::string &code, const std::string &message,
+                      const flutter::EncodableValue *) {
+            completer({"cancel", "", code, message});
+          },
+          [completer]() {
+            completer({"cancel", "", "download_delegate_unavailable",
+                       "The download delegate is unavailable."});
+          }));
 }
 
 void WebviewBridge::OnNavigationRequested(
@@ -781,33 +1188,41 @@ void WebviewBridge::SetPointerButtonState(int64_t button, bool is_down) {
 }
 
 std::optional<WindowsRenderingError>
-WebviewBridge::SetSize(double width, double height, double scale_factor) {
+WebviewBridge::SetSize(double width, double height, double scale_factor,
+                       std::optional<SurfaceOrigin> origin) {
   if (!std::isfinite(width) || !std::isfinite(height) ||
       !std::isfinite(scale_factor) || width <= 0 || height <= 0 ||
       scale_factor <= 0 ||
       width >= static_cast<double>((std::numeric_limits<size_t>::max)()) ||
       height >= static_cast<double>((std::numeric_limits<size_t>::max)()) ||
+      (origin && (!std::isfinite(origin->x) || !std::isfinite(origin->y))) ||
       scale_factor >=
           static_cast<double>((std::numeric_limits<float>::max)())) {
     return RenderingError("invalid_surface_size", "webview_surface_size",
                           "The WebView surface size is invalid.", E_INVALIDARG);
   }
 
+  const bool resize = !surface_size_set_ || width != surface_width_ ||
+                      height != surface_height_ || scale_factor != surface_scale_;
   const HRESULT surface_result = webview_->SetSurfaceSize(
-      static_cast<size_t>(width), static_cast<size_t>(height),
-      static_cast<float>(scale_factor));
+      width, height, static_cast<float>(scale_factor), origin);
   if (FAILED(surface_result)) {
     return RenderingError("webview_surface_update_failed", "webview_surface",
                           "Updating the WebView surface failed.",
                           surface_result);
   }
-  surface_size_set_ = true;
-
-  if (auto error = texture_bridge_->Resize()) {
-    webview_->SetVisible(false);
-    return error;
+  if (resize) {
+    if (auto error = texture_bridge_->Resize()) {
+      surface_size_set_ = false;
+      webview_->SetVisible(false);
+      return error;
+    }
+    surface_width_ = width;
+    surface_height_ = height;
+    surface_scale_ = scale_factor;
   }
-  return UpdateRenderingState();
+  surface_size_set_ = true;
+  return resize ? UpdateRenderingState() : std::nullopt;
 }
 
 std::optional<WindowsRenderingError>
@@ -869,8 +1284,8 @@ bool WebviewBridge::LoadRequest(const std::string &url,
   return webview_->LoadRequest(url, method, headers, body);
 }
 
-void WebviewBridge::LoadStringContent(const std::string &content) {
-  webview_->LoadStringContent(content);
+HRESULT WebviewBridge::LoadStringContent(const std::string &content) {
+  return webview_->LoadStringContent(content);
 }
 
 bool WebviewBridge::Reload() { return webview_->Reload(); }
@@ -900,14 +1315,14 @@ bool WebviewBridge::Resume() {
   return !UpdateRenderingState().has_value();
 }
 
-void WebviewBridge::SetVirtualHostNameMapping(const std::string &host_name,
-                                              const std::string &path,
-                                              int64_t access_kind) {
-  webview_->SetVirtualHostNameMapping(
+HRESULT WebviewBridge::SetVirtualHostNameMapping(const std::string &host_name,
+                                               const std::string &path,
+                                               int64_t access_kind) {
+  return webview_->SetVirtualHostNameMapping(
       host_name, path, static_cast<WebviewHostResourceAccessKind>(access_kind));
 }
 
-bool WebviewBridge::ClearVirtualHostNameMapping(const std::string &host_name) {
+HRESULT WebviewBridge::ClearVirtualHostNameMapping(const std::string &host_name) {
   return webview_->ClearVirtualHostNameMapping(host_name);
 }
 

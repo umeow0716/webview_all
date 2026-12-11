@@ -7,7 +7,7 @@ endif()
 set(PROJECT_NAME "webview_all_windows")
 
 set(WIL_VERSION "1.0.220914.1")
-set(WEBVIEW_VERSION "1.0.2365.46")
+set(WEBVIEW_VERSION "1.0.3650.58")
 
 message(VERBOSE "CMake system version is ${CMAKE_SYSTEM_VERSION} (using SDK ${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION})")
 
@@ -51,6 +51,7 @@ set(PLUGIN_SOURCES
   "src/plugin/webview_all_windows_plugin.cc"
   "src/plugin/windows_host_api.cc"
   "src/webview/webview.cc"
+  "src/webview/resource_bridge.cc"
   "src/webview/webview_bridge.cc"
   "src/webview/webview_host.cc"
   "src/rendering/graphics_context.cc"
@@ -72,11 +73,13 @@ set_target_properties(${PLUGIN_NAME} PROPERTIES
 )
 
 target_link_libraries(${PLUGIN_NAME} PRIVATE
+  shlwapi
   ${CMAKE_BINARY_DIR}/packages/Microsoft.Web.WebView2/build/native/Microsoft.Web.WebView2.targets
   ${CMAKE_BINARY_DIR}/packages/Microsoft.Windows.ImplementationLibrary/build/native/Microsoft.Windows.ImplementationLibrary.targets
   flutter
   flutter_wrapper_plugin
   runtimeobject
+  ole32
 )
 
 target_compile_definitions(${PLUGIN_NAME} PRIVATE

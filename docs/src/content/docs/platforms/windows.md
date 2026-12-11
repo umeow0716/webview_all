@@ -3,7 +3,7 @@ title: Windows
 description: WebView2 implementation, runtime setup, APIs, and limits.
 ---
 
-Windows is provided by `webview_all_windows 1.4.0` and uses Microsoft Edge WebView2.
+Windows is provided by `webview_all_windows` and uses Microsoft Edge WebView2.
 
 ## Engine
 
@@ -20,7 +20,8 @@ Windows is provided by `webview_all_windows 1.4.0` and uses Microsoft Edge WebVi
 
 ## Environment
 
-Ensure WebView2 is configured before constructing controllers when you need custom paths or arguments:
+Configure custom paths or arguments before the first controller or session capability query.
+`WebViewSession.getCapabilities()` initializes the shared environment when needed to query native InPrivate support:
 
 ```dart
 await WindowsWebViewController.ensureEnvironment(
@@ -30,19 +31,24 @@ await WindowsWebViewController.ensureEnvironment(
 );
 ```
 
-Equivalent calls reuse the active environment, including concurrent calls made
-while the environment is still being created. A call with conflicting options
-fails with `environment_configuration_conflict`; it never silently switches
-profiles. The older `initializeEnvironment` remains available for callers that
-intentionally require a single strict initialization call.
+From 1.4.7, a call with all options null reuses the selected environment,
+including one still being created. With no selected environment, it initializes
+the defaults. Explicit options describe a complete configuration, with omitted
+or empty paths selecting platform defaults. Matching configurations reuse the
+shared environment; conflicting configurations fail with
+`environment_configuration_conflict`. The older `initializeEnvironment` remains
+available for strict one-time initialization. Configure custom options before
+the first controller, cookie operation, or website-data cleanup.
 
 Environment creation checks the WebView2 Runtime and profile only. Graphics
 capture, Direct3D, and Windows Composition are initialized later when the first
 controller is created, so `ensureEnvironment` is not rejected by an unrelated
 rendering capability.
 
-Website-data cleanup can carry its own environment configuration and does not
-start graphics capture or allocate a Flutter texture:
+The default `WebViewCookieManager` and `WebViewDataManager` use the selected
+environment without repeating its options. Website-data cleanup does not start
+graphics capture or allocate a Flutter texture. When cleanup is the first
+operation, its manager can select the environment directly:
 
 ```dart
 final manager = WebViewDataManager.fromPlatformCreationParams(
@@ -53,6 +59,10 @@ final manager = WebViewDataManager.fromPlatformCreationParams(
 );
 final result = await manager.clearAllWebsiteData();
 ```
+
+The default cookie manager supports setting session cookies before creating a
+page. Session cookies still expire when the native browser session ends; set an
+expiry date for cookies that need to survive application restarts.
 
 Check runtime version:
 
@@ -102,6 +112,12 @@ requires a successfully registered `ICoreWebView2_4` download handler. Unsupport
 restrictions report `not_supported`; native failures report `method_failed` with
 the setting name and HRESULT.
 
+From 1.4.8, the common [download delegate](/webview_all/guides/downloads/)
+lets the app select a file target and receive download progress and results.
+`downloadsEnabled` controls permission to download, not whether a window opens.
+The offscreen native WebView cannot supply a reliably visible download panel;
+use application-owned UI when a save prompt is needed.
+
 `WindowsPopupWindowPolicy`:
 
 | Value | Behavior |
@@ -128,7 +144,7 @@ final widget = WebViewWidget.fromPlatformCreationParams(
 
 | API | Purpose |
 | --- | --- |
-| `ensureEnvironment(...)` | Idempotently creates or reuses the matching shared WebView2 environment. |
+| `ensureEnvironment(...)` | Reuses the selected shared environment; explicit options must match its configuration. |
 | `openDevTools()` | Opens WebView2 DevTools. |
 | `suspend()` / `resume()` | Suspends or resumes the WebView. |
 | `setPopupWindowPolicy(policy)` | Changes popup handling after creation. |
@@ -148,7 +164,7 @@ WebView behavior and do not constitute a sandbox for untrusted content.
 
 `onNavigationRequest` covers controller loads and WebView2 main-frame navigations initiated by page content, including redirects and popups opened with `sameWindow`. Controller loads are approved before native dispatch so custom methods, headers, and bodies are preserved. Page-initiated navigations wait for the asynchronous Dart policy through cancel-and-replay, and the intentional cancellation is suppressed from `onWebResourceError`.
 
-Local files and Flutter assets use private randomized HTTPS hosts per controller. Paths are canonicalized, asset traversal and symlink escapes are rejected, cross-origin access is denied, and mappings are cleared before unrelated remote or inline navigation.
+Each controller gives local file directories and the Flutter asset bundle separate private HTTPS hosts. It retains those mappings so that back and forward navigation and reloads can reopen local pages. Paths are canonicalized, asset traversal and symlink escapes are rejected, and cross-origin access is denied.
 
 ## Resource Lifecycle
 
@@ -237,20 +253,33 @@ Windows-specific response classes add request and response detail:
 
 ## Known Limits
 
+- `loadHtmlString` accepts up to 2 MB of HTML through WebView2
+  `NavigateToString`. `baseUrl` resolves relative links without changing the
+  document's origin. Rejected loads throw `PlatformException` with code
+  `method_failed` and the native HRESULT in `details['hresult']`. Use
+  `loadFile` or resource delegates for larger local documents.
 - Scrollbars and overscroll are implemented with injected CSS because WebView2 does not expose stable direct APIs for every scrollbar behavior.
 - The app must ensure that the WebView2 Runtime is available on target machines.
 - WebAuthn availability is owned by the WebView2 Runtime, Windows, and the
   credential provider. An [upstream WebView2 report](https://github.com/MicrosoftEdge/WebView2Feedback/issues/5663)
   tracks failures observed in Windows Server and virtualized environments.
-- Configure custom environment options before creating controllers or pass the same options to `WindowsWebViewDataManagerCreationParams`.
+- Configure custom environment options before the first controller, cookie operation, or website-data cleanup. Default managers reuse that environment; explicit manager options must match it. Changing directories does not migrate existing website data.
 - WebView2 environment, composition texture, and frame-capture startup failures
   are returned as `PlatformException`s instead of terminating the process
   through native assertions.
 - Windows initialization exceptions include a stable failure stage, HRESULT,
   remote-session flag, and the detected WebView2 Runtime version when
-  available. See [Errors and Limits](/reference/errors-and-limits/).
+  available. See [Errors and Limits](/webview_all/reference/errors-and-limits/).
 - Initialization is retryable and idempotent. Native channels, event
   subscriptions, streams, and delegates are released exactly once by explicit
   disposal or fallback finalization.
 - Surface resize updates are generation-checked and follow runtime display/DPI
   changes, so stale work cannot overwrite the current texture size.
+
+## Input methods and native popups
+
+The widget synchronizes WebView2 placement, size and DPI so IME candidates
+follow the page caret through movement, uniform scaling and hide/show changes.
+Flutter rotation, non-uniform scaling and perspective can make native popup placement
+approximate; the plugin logs a diagnostic and keeps rendering. When using the
+low-level `Webview` directly, retain automatic `scaleFactor` for accurate placement.

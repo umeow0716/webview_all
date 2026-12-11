@@ -12,16 +12,22 @@ pkg_check_modules(WEBKIT REQUIRED IMPORTED_TARGET webkit2gtk-4.1)
 add_library(${PLUGIN_NAME} SHARED
   "src/common/method_channel_utils.cc"
   "src/platform/flutter_view.cc"
+  "src/platform/webview_clip.cc"
   "src/plugin/webview_all_linux_plugin.cc"
   "src/plugin/host_compatibility.cc"
   "src/plugin/root_channel.cc"
   "src/webview/linux_webview.cc"
   "src/webview/download_policy.cc"
+  "src/webview/webview_environment.cc"
   "src/webview/webview_javascript.cc"
   "src/webview/webview_method_handler.cc"
+  "src/webview/webview_browser.cc"
+  "src/webview/webview_network.cc"
+  "src/webview/webview_schemes.cc"
 )
 
 apply_standard_settings(${PLUGIN_NAME})
+target_compile_features(${PLUGIN_NAME} PRIVATE cxx_std_17)
 set_target_properties(${PLUGIN_NAME} PROPERTIES
   CXX_VISIBILITY_PRESET hidden
 )

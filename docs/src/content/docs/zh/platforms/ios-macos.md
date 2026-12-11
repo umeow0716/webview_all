@@ -3,7 +3,7 @@ title: iOS 和 macOS
 description: WKWebView 实现、WebKit API 和 Apple 平台差异。
 ---
 
-iOS 和 macOS 由 `webview_all_wkwebview ^1.4.0` 提供。
+iOS 和 macOS 由 `webview_all_wkwebview ^1.5.5` 提供。
 
 | 项 | 值 |
 | --- | --- |
@@ -13,8 +13,8 @@ iOS 和 macOS 由 `webview_all_wkwebview ^1.4.0` 提供。
 | Delegate | `WebKitNavigationDelegate` |
 | Cookie manager | `WebKitWebViewCookieManager` |
 | 引擎 | `WKWebView` |
-| 最低 iOS | 13.0+ |
-| 最低 macOS | 10.15+ |
+| 最低 iOS | 14.0+ |
+| 最低 macOS | 11.0+ |
 
 ## 创建参数
 
@@ -33,6 +33,28 @@ final params = WebKitWebViewControllerCreationParams(
 | `allowsInlineMediaPlayback` | 允许 HTML5 视频内联播放。 |
 | `limitsNavigationsToAppBoundDomains` | 在 iOS 14+、macOS 11+ 启用 App-Bound Domains；更早系统打印版本要求并保留默认值。 |
 | `javaScriptCanOpenWindowsAutomatically` | 控制 JS 自动打开窗口。 |
+
+## iOS 手势策略
+
+从 1.4.10 起，可在创建 Widget 时选择手势策略：
+
+```dart
+WebViewWidget.fromPlatformCreationParams(
+  params: WebKitWebViewWidgetCreationParams(
+    controller: controller.platform,
+    uiKitGestureBlockingPolicy:
+        WebKitGestureBlockingPolicy.doNotBlockGesture,
+  ),
+);
+```
+
+默认使用 `fallbackToPluginDefault`。`eager` 和 `waitUntilTouchesEnded` 可用于较早的受支持
+Flutter；`doNotBlockGesture` 需要 Flutter 3.47+，可用于规避部分触摸无响应
+问题，但可能让 WebView 识别本应交给 Flutter 的手势。仅在遇到问题时选择，
+并验证滚动和覆盖在 WebView 上的 Flutter 控件。
+
+也接受新版 Flutter 的 `UiKitViewGestureBlockingPolicy` 枚举。旧 Flutter 请求
+`doNotBlockGesture`，或在 macOS 请求非默认策略时，会打印说明并保留默认行为。
 
 ## 主要 API
 
@@ -80,20 +102,30 @@ macOS 与 iOS 共用 Dart 包。macOS 端只使用公开原生 WebKit API，并�
 | 滚动位置与回调 | macOS `WKWebView` 没有公开内部 scroll view；调用会打印说明并安全忽略，读取返回 `Offset.zero`。 |
 | 滚动条与 overscroll | macOS 没有对应公开 API；调用会打印说明并安全忽略。 |
 | 背景色 | macOS 12+ 使用原生 `underPageBackgroundColor`；更早系统打印版本要求并安全忽略。 |
-| 缩放 | 使用原生 `allowsMagnification`，不使用 JavaScript 兜底。 |
+| 手势缩放（`enableZoom`） | 使用原生 `allowsMagnification`，不使用 JavaScript 兜底。 |
 | inspect | 需要 macOS 13.3+；更早系统打印版本要求并安全忽略。 |
 | link preview | 取决于系统支持。 |
 
 这些兼容逻辑由 `webview_all_wkwebview` 子插件负责，主 `webview_all` Controller 不再包含 macOS 特判。
 
-## Engine 关闭
+## <span id="engine-关闭">引擎生命周期</span>
 
-子插件会在 iOS application termination、受支持的 scene disconnect 或 Flutter
-engine detach 时进行幂等清理：停止向 Dart 发消息，并移除 Pigeon handler 和
-instance；生命周期回调重复到达也不会出错。macOS 继续使用 Flutter 的 engine
-detach 回调。
+iOS 窗口断开连接后，如果 Flutter 引擎仍在运行，其他窗口仍可使用同一引擎创建
+WebView。iOS 和 macOS 会在引擎分离时释放插件通道，iOS 应用终止时也会释放。
+此后仍由原生代码持有的 WebView 会停止向 Dart 转发属性变化和 JavaScript 通道消息。
 
-当 Flutter engine 提供公开 scene 协议时，插件会自动注册 scene 生命周期。
-iOS 原生 `WKWebView` 访问入口也支持传入 `FlutterPluginRegistrar`：可用时使用
-Flutter 官方 registrar 查询，较早的受支持 Flutter 版本使用按 engine 隔离的兼容
-查询，无需修改宿主应用。
+在 iOS 上，可以通过 `FlutterPluginRegistrar` 查询所属引擎的原生 `WKWebView`。
+插件优先使用 Flutter 提供的查询接口，在较早的受支持版本上也提供相同能力。
+
+## 网页缩放
+
+自 1.5.1 起，可在网页首次加载前或加载后调用统一接口：
+
+```dart
+await controller.setPageZoom(3.0); // 放大至 300%
+await controller.setPageZoom(1.0); // 恢复至 100%
+```
+
+iOS 和 macOS 使用原生 `WKWebView.pageZoom`，不修改网页 CSS 或 viewport。
+允许范围为 `0.25` 到 `5.0`，重复设置同一数值不会累乘。
+`enableZoom` 继续控制用户手势，和此接口相互独立。

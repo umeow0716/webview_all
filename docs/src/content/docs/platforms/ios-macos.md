@@ -3,7 +3,7 @@ title: iOS and macOS
 description: WKWebView implementation, WebKit APIs, and Apple platform differences.
 ---
 
-iOS and macOS are provided by `webview_all_wkwebview ^1.4.0`. `webview_all` registers it as the default implementation for both Apple platforms.
+iOS and macOS are provided by `webview_all_wkwebview ^1.5.5`. `webview_all` registers it as the default implementation for both Apple platforms.
 
 ## Engine
 
@@ -16,8 +16,8 @@ iOS and macOS are provided by `webview_all_wkwebview ^1.4.0`. `webview_all` regi
 | Navigation delegate | `WebKitNavigationDelegate` |
 | Cookie manager | `WebKitWebViewCookieManager` |
 | Engine | `WKWebView` |
-| Minimum iOS | 13.0+ |
-| Minimum macOS | 10.15+ |
+| Minimum iOS | 14.0+ |
+| Minimum macOS | 11.0+ |
 
 ## Creation Params
 
@@ -38,6 +38,30 @@ final controller = WebViewController.fromPlatformCreationParams(params);
 | `allowsInlineMediaPlayback` | Allows inline HTML5 video playback instead of fullscreen-only playback. |
 | `limitsNavigationsToAppBoundDomains` | Enables App-Bound Domains on iOS 14+ and macOS 11+. Earlier systems log the requirement and keep the native default. |
 | `javaScriptCanOpenWindowsAutomatically` | Controls JavaScript popup permission. `null` uses the native default. |
+
+## iOS Gesture Policies
+
+From 1.4.10, a widget can select how Flutter blocks native gesture recognizers:
+
+```dart
+WebViewWidget.fromPlatformCreationParams(
+  params: WebKitWebViewWidgetCreationParams(
+    controller: controller.platform,
+    uiKitGestureBlockingPolicy:
+        WebKitGestureBlockingPolicy.doNotBlockGesture,
+  ),
+);
+```
+
+The default is `fallbackToPluginDefault`. `eager` and `waitUntilTouchesEnded` work with
+older supported Flutter versions. `doNotBlockGesture` requires Flutter 3.47+
+and can work around unresponsive touches, but may let the WebView recognize
+gestures that should belong to Flutter. Use it when needed and verify scrolling
+and Flutter controls displayed above the WebView.
+
+Flutter's newer `UiKitViewGestureBlockingPolicy` enum is also accepted. Older
+Flutter versions log a diagnostic and keep the default when asked to use
+`doNotBlockGesture`; macOS does the same for non-default policies.
 
 ## Controller API
 
@@ -122,19 +146,17 @@ emulate missing view APIs.
 These compatibility decisions are handled by `webview_all_wkwebview`, not by
 the main `webview_all` controller.
 
-## Engine Shutdown
+## <span id="engine-shutdown">Engine lifecycle</span>
 
-The child plugin performs idempotent teardown when the iOS application
-terminates, a supported scene disconnects, or the Flutter engine detaches:
-calls to Dart are disabled and Pigeon handlers and instances are cleared.
-Repeated lifecycle callbacks are harmless. macOS continues to use Flutter's
-engine-detach callback.
+On iOS, a scene can disconnect while its Flutter engine keeps running. A new
+WebView can use the same engine in another window. On iOS and macOS, the plugin
+releases its channels when the engine detaches. It also releases them when the
+iOS app terminates. A native WebView that outlives the engine stops forwarding
+property changes and JavaScript channel messages to Dart.
 
-Scene lifecycle registration is enabled automatically when the Flutter engine
-exposes the public scene protocol. The iOS native `WKWebView` accessor also
-accepts a `FlutterPluginRegistrar`: it uses Flutter's registrar lookup when
-available and an engine-isolated compatibility lookup on earlier supported
-Flutter versions. No host application changes are required.
+On iOS, you can use a `FlutterPluginRegistrar` to look up a native `WKWebView`
+belonging to that engine. The plugin uses Flutter's registrar lookup when
+available and provides the same lookup on earlier supported Flutter versions.
 
 ## Known Limits
 
@@ -143,3 +165,16 @@ Flutter versions. No host application changes are required.
 - Passkeys require the relying-party domain to be configured as an Associated
   Domain and remain subject to OS and credential-provider availability.
 - Permission handling still depends on OS privacy entitlements and user decisions.
+
+## Page zoom
+
+Since 1.5.1, use the common API before the first load or on an existing page:
+
+```dart
+await controller.setPageZoom(3.0); // 300%
+await controller.setPageZoom(1.0); // Reset to 100%
+```
+
+iOS and macOS use native `WKWebView.pageZoom` without editing page CSS or the
+viewport. Accepted factors range from `0.25` to `5.0`; repeating a value does not
+multiply the zoom. `enableZoom` controls user gestures independently.

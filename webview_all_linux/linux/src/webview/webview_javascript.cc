@@ -1,7 +1,10 @@
 #include "common/method_channel_utils.h"
 #include "webview/webview_internal.h"
+#include "webview/webview_message_bridge.h"
+#include "webview/webview_scroll_hook.h"
 
 #include <cstring>
+#include <initializer_list>
 
 static FlValue *serialize_js_result(JSCValue *value) {
   if (value == nullptr || jsc_value_is_null(value) ||
@@ -44,9 +47,12 @@ void update_history(LinuxWebView *webview) {
 
 void emit_url_change(LinuxWebView *webview) {
   const gchar *uri = webkit_web_view_get_uri(webview->web_view);
-  if (uri == nullptr) {
+  if (!webview->event_listening || uri == nullptr ||
+      g_strcmp0(webview->last_emitted_uri, uri) == 0) {
     return;
   }
+  g_free(webview->last_emitted_uri);
+  webview->last_emitted_uri = g_strdup(uri);
   FlValue *event = make_event("urlChanged");
   fl_value_set_string_take(event, "url", fl_value_new_string(uri));
   send_event(webview, event);
@@ -241,6 +247,71 @@ void javascript_channel_message_received_cb(WebKitUserContentManager *manager,
   g_object_unref(owner);
 }
 
+static gchar *message_string_property(JSCValue *value, const gchar *name) {
+  JSCValue *property = jsc_value_object_get_property(value, name);
+  gchar *text = jsc_value_is_string(property)
+                    ? jsc_value_to_string(property)
+                    : nullptr;
+  g_object_unref(property);
+  return text;
+}
+
+static void message_metadata_received_cb(WebKitUserContentManager *manager,
+                                         WebKitJavascriptResult *result,
+                                         gpointer user_data) {
+  LinuxWebView *webview = static_cast<LinuxWebView *>(user_data);
+  JSCValue *value = webkit_javascript_result_get_js_value(result);
+  if (!jsc_value_is_object(value)) return;
+  g_autofree gchar *name = message_string_property(value, "channelName");
+  if (name == nullptr || !g_hash_table_contains(webview->js_channels, name) ||
+      g_hash_table_contains(webview->js_channel_worlds, name)) {
+    return;
+  }
+  g_autofree gchar *message = message_string_property(value, "message");
+  if (message == nullptr) return;
+  FlValue *event = make_event("javaScriptChannelMessage");
+  fl_value_set_string_take(event, "channelName", fl_value_new_string(name));
+  fl_value_set_string_take(event, "message", fl_value_new_string(message));
+  for (const gchar *key : {"sourceUrl", "sourceOrigin"}) {
+    g_autofree gchar *text = message_string_property(value, key);
+    if (text != nullptr && *text != '\0') {
+      fl_value_set_string_take(event, key, fl_value_new_string(text));
+    }
+  }
+  JSCValue *main_frame = jsc_value_object_get_property(value, "isMainFrame");
+  if (jsc_value_is_boolean(main_frame)) {
+    fl_value_set_string_take(event, "isMainFrame",
+                            fl_value_new_bool(jsc_value_to_boolean(main_frame)));
+  }
+  g_object_unref(main_frame);
+  send_event(webview, event);
+}
+
+void register_message_metadata_handler(LinuxWebView *webview) {
+  // Only the isolated world can reach this signal's handler. The public
+  // per-channel handlers above continue to treat all input as message text.
+  const gulong signal_id = g_signal_connect(
+      webview->content_manager,
+      "script-message-received::__webview_all.message_metadata",
+      G_CALLBACK(message_metadata_received_cb), webview);
+  webview->message_metadata_enabled =
+      webkit_user_content_manager_register_script_message_handler_in_world(
+          webview->content_manager, kMessageHandler, kMessageWorld);
+  if (!webview->message_metadata_enabled) {
+    g_signal_handler_disconnect(webview->content_manager, signal_id);
+  }
+}
+
+void unregister_message_metadata_handler(LinuxWebView *webview) {
+  if (!webview->message_metadata_enabled) return;
+  g_signal_handlers_disconnect_by_func(
+      webview->content_manager,
+      reinterpret_cast<gpointer>(message_metadata_received_cb), webview);
+  webkit_user_content_manager_unregister_script_message_handler_in_world(
+      webview->content_manager, kMessageHandler, kMessageWorld);
+  webview->message_metadata_enabled = FALSE;
+}
+
 void destroy_js_channel_handler_data(gpointer data, GClosure *closure) {
   JavaScriptChannelHandlerData *handler_data =
       static_cast<JavaScriptChannelHandlerData *>(data);
@@ -253,9 +324,9 @@ void destroy_js_channel_handler_data(gpointer data, GClosure *closure) {
 }
 
 void evaluate_javascript(WebKitWebView *web_view, const gchar *script,
-                         FlMethodCall *method_call) {
+                         FlMethodCall *method_call, const gchar *world_name) {
   g_object_ref(method_call);
-  webkit_web_view_evaluate_javascript(web_view, script, -1, nullptr, nullptr,
+  webkit_web_view_evaluate_javascript(web_view, script, -1, world_name, nullptr,
                                       nullptr, script_finished_cb, method_call);
 }
 
@@ -290,21 +361,7 @@ const gchar *console_hook_script() {
   )";
 }
 
-const gchar *scroll_hook_script() {
-  return R"(
-    (function() {
-      if (window.__webviewAllScrollHookInstalled) return;
-      window.__webviewAllScrollHookInstalled = true;
-      window.addEventListener('scroll', function() {
-        try {
-          window.webkit.messageHandlers.__webview_all_scroll.postMessage(
-            [window.scrollX || 0, window.scrollY || 0].join(',')
-          );
-        } catch (_) {}
-      }, { passive: true });
-    })();
-  )";
-}
+const gchar *scroll_hook_script() { return kScrollHookScript; }
 
 static void add_user_script(WebKitUserContentManager *manager,
                             const gchar *source) {
@@ -385,6 +442,17 @@ gchar *build_overscroll_style_script(LinuxWebView *webview) {
 void rebuild_user_scripts(LinuxWebView *webview) {
   webkit_user_content_manager_remove_all_scripts(webview->content_manager);
 
+  // Pages without channels stay untouched by the relay.
+  if (webview->message_metadata_enabled &&
+      g_hash_table_size(webview->js_channels) > 0) {
+    WebKitUserScript *relay = webkit_user_script_new_for_world(
+        kMessageRelayScript, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, kMessageWorld, nullptr,
+        nullptr);
+    webkit_user_content_manager_add_script(webview->content_manager, relay);
+    webkit_user_script_unref(relay);
+  }
+
   if (!webview->vertical_scrollbar_enabled ||
       !webview->horizontal_scrollbar_enabled) {
     gchar *scrollbar_script = build_scrollbar_style_script(webview);
@@ -407,18 +475,34 @@ void rebuild_user_scripts(LinuxWebView *webview) {
     add_user_script(webview->content_manager, scroll_hook_script());
   }
 
-  GHashTableIter iter;
-  gpointer key = nullptr;
-  g_hash_table_iter_init(&iter, webview->js_channels);
-  while (g_hash_table_iter_next(&iter, &key, nullptr)) {
-    const gchar *name = static_cast<const gchar *>(key);
-    gchar *source = g_strdup_printf(
-        "window.%s = { postMessage: function(message) { "
-        "window.webkit.messageHandlers.%s.postMessage(String(message)); } };",
-        name, name);
-    add_user_script(webview->content_manager, source);
-    g_free(source);
+  GHashTable *page_channels = g_hash_table_new(g_str_hash, g_str_equal);
+  GHashTableIter channel_iter;
+  gpointer channel_name;
+  g_hash_table_iter_init(&channel_iter, webview->js_channels);
+  while (g_hash_table_iter_next(&channel_iter, &channel_name, nullptr)) {
+    const gchar *world = static_cast<const gchar *>(
+        g_hash_table_lookup(webview->js_channel_worlds, channel_name));
+    if (world == nullptr) {
+      g_hash_table_insert(page_channels, channel_name, GINT_TO_POINTER(1));
+    } else {
+      g_autofree gchar *source = g_strdup_printf(
+          "globalThis['%s'] = {postMessage: function(value) "
+          "{window.webkit.messageHandlers['%s'].postMessage(String(value));}};",
+          static_cast<const gchar *>(channel_name),
+          static_cast<const gchar *>(channel_name));
+      WebKitUserScript *script = webkit_user_script_new_for_world(
+          source, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+          WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, world, nullptr, nullptr);
+      webkit_user_content_manager_add_script(webview->content_manager, script);
+      webkit_user_script_unref(script);
+    }
   }
+  if (g_hash_table_size(page_channels) > 0) {
+    gchar *channel_source = build_javascript_channels_script(page_channels);
+    add_user_script(webview->content_manager, channel_source);
+    g_free(channel_source);
+  }
+  g_hash_table_destroy(page_channels);
 
   for (guint index = 0; index < webview->user_script_order->len; ++index) {
     const gchar *identifier = static_cast<const gchar *>(

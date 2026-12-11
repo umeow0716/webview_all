@@ -138,6 +138,8 @@ void main() {
           };
       PigeonOverrides.wKUIDelegate_new =
           ({
+            Future<List<String>?> Function(WKUIDelegate, bool, bool)?
+            onFileSelector,
             void Function(
               WKUIDelegate,
               WKWebView,
@@ -175,6 +177,7 @@ void main() {
             return uiDelegate ??
                 CapturingUIDelegate(
                   onCreateWebView: onCreateWebView,
+                  onFileSelector: onFileSelector,
                   requestMediaCapturePermission: requestMediaCapturePermission,
                   runJavaScriptAlertPanel: runJavaScriptAlertPanel,
                   runJavaScriptConfirmPanel: runJavaScriptConfirmPanel,
@@ -431,6 +434,58 @@ void main() {
         },
       );
     });
+
+    test('generic media policy configures Apple before view creation', () {
+      createControllerWithMocks();
+      const generic = PlatformWebViewControllerCreationParams(
+        mediaPlaybackPolicy: WebViewMediaPlaybackPolicy.allowWithoutUserGesture,
+      );
+      final params =
+          WebKitWebViewControllerCreationParams.fromPlatformWebViewControllerCreationParams(
+            generic,
+          );
+      expect(params.mediaTypesRequiringUserAction, isEmpty);
+      expect(params.mediaPlaybackPolicy, generic.mediaPlaybackPolicy);
+      final explicit =
+          WebKitWebViewControllerCreationParams.fromPlatformWebViewControllerCreationParams(
+            generic,
+            mediaTypesRequiringUserAction: {PlaybackMediaTypes.audio},
+          );
+      expect(explicit.mediaTypesRequiringUserAction, {
+        PlaybackMediaTypes.audio,
+      });
+    });
+
+    test(
+      'file selectors receive hints, cancel errors and restore defaults',
+      () async {
+        final native = FileSelectorWebView();
+        final controller = createControllerWithMocks(
+          createMockWebView: (_, {dynamic observeValue}) => native,
+        );
+        WebViewFileSelectorParams? received;
+        await controller.setFileSelector((params) async {
+          received = params;
+          return ['/one', '/two'];
+        });
+        expect(native.fileSelectorEnabled, isTrue);
+        final delegate = CapturingUIDelegate.lastCreatedDelegate;
+        expect(await delegate.onFileSelector!(delegate, true, true), [
+          '/one',
+          '/two',
+        ]);
+        expect(received!.mode, WebViewFileSelectorMode.openMultiple);
+        expect(received!.allowsDirectories, isTrue);
+        expect(received!.isCaptureEnabled, isNull);
+        await controller.setFileSelector(
+          (_) async => throw StateError('picker failed'),
+        );
+        expect(await delegate.onFileSelector!(delegate, false, false), isEmpty);
+        await controller.setFileSelector(null);
+        expect(native.fileSelectorEnabled, isFalse);
+        expect(await delegate.onFileSelector!(delegate, false, false), isEmpty);
+      },
+    );
 
     test('loadFile', () async {
       final mockWebView = MockUIViewWKWebView();
@@ -918,6 +973,9 @@ void main() {
       ).called(1);
       verify(mockWebView.removeObserver(mockWebView, 'URL')).called(1);
       verify(mockWebView.removeObserver(mockWebView, 'canGoBack')).called(1);
+      clearInteractions(mockWebView);
+      expect(await controller.setPageZoom(2), isFalse);
+      verifyZeroInteractions(mockWebView);
     });
 
     test('runJavaScript', () {
@@ -1546,6 +1604,100 @@ void main() {
       await expectLater(duplicateRegistration, throwsArgumentError);
     });
 
+    group('JavaScript channel worlds', () {
+      setUp(() {
+        PigeonOverrides.wKScriptMessageHandler_new =
+            ({required didReceiveScriptMessage, dynamic observeValue}) =>
+                WKScriptMessageHandler.pigeon_detached(
+                  didReceiveScriptMessage: didReceiveScriptMessage,
+                );
+      });
+
+      test('removed isolated channel name can be reused in the page', () async {
+        final native = WorldAwareUserContentController();
+        final controller = createControllerWithMocks(
+          mockUserContentController: native,
+        );
+        final params = JavaScriptChannelParams(
+          name: 'Bridge',
+          onMessageReceived: (_) {},
+        );
+
+        await controller.addJavaScriptChannelInWorld(
+          params,
+          const WebViewJavaScriptWorld.isolated('one'),
+        );
+        await controller.removeJavaScriptChannel(params.name);
+        await controller.addJavaScriptChannel(params);
+
+        expect(native.worldChannels, isEmpty);
+        verify(native.addScriptMessageHandler(any, params.name)).called(1);
+      });
+
+      test('duplicate registration preserves the installed world', () async {
+        final native = WorldAwareUserContentController();
+        final controller = createControllerWithMocks(
+          mockUserContentController: native,
+        );
+        final params = JavaScriptChannelParams(
+          name: 'Bridge',
+          onMessageReceived: (_) {},
+        );
+
+        await controller.addJavaScriptChannelInWorld(
+          params,
+          const WebViewJavaScriptWorld.isolated('one'),
+        );
+        await expectLater(
+          controller.addJavaScriptChannelInWorld(
+            params,
+            const WebViewJavaScriptWorld.isolated('two'),
+          ),
+          throwsArgumentError,
+        );
+        await controller.addUserScript(
+          const WebViewUserScript(source: 'globalThis.ready = true;'),
+        );
+
+        expect(native.worldChannels, {'webview_all.one:Bridge'});
+        verifyNever(native.addScriptMessageHandler(any, params.name));
+        await controller.removeJavaScriptChannel(params.name);
+        expect(native.worldChannels, isEmpty);
+      });
+
+      test(
+        'concurrent duplicate cannot change the first channel world',
+        () async {
+          final native = WorldAwareUserContentController();
+          final controller = createControllerWithMocks(
+            mockUserContentController: native,
+          );
+          final params = JavaScriptChannelParams(
+            name: 'Bridge',
+            onMessageReceived: (_) {},
+          );
+
+          final first = controller.addJavaScriptChannelInWorld(
+            params,
+            const WebViewJavaScriptWorld.isolated('one'),
+          );
+          final duplicate = expectLater(
+            controller.addJavaScriptChannelInWorld(
+              params,
+              const WebViewJavaScriptWorld.isolated('two'),
+            ),
+            throwsArgumentError,
+          );
+          await first;
+          await duplicate;
+
+          expect(native.worldChannels, {'webview_all.one:Bridge'});
+          await controller.removeJavaScriptChannel(params.name);
+          expect(native.worldChannels, isEmpty);
+        },
+      );
+    });
+
     test('removeJavaScriptChannel', () async {
       PigeonOverrides.wKScriptMessageHandler_new =
           ({
@@ -1886,7 +2038,7 @@ void main() {
         MockWKWebViewConfiguration(),
         WKNavigationAction.pigeon_detached(
           request: mockRequest,
-          targetFrame: WKFrameInfo.pigeon_detached(
+          targetFrame: _frameInfo(
             isMainFrame: false,
             request: MockURLRequest(),
           ),
@@ -2140,10 +2292,7 @@ void main() {
           port: 0,
           securityProtocol: '',
         ),
-        WKFrameInfo.pigeon_detached(
-          isMainFrame: false,
-          request: MockURLRequest(),
-        ),
+        _frameInfo(isMainFrame: false, request: MockURLRequest()),
         MediaCaptureType.microphone,
       );
 
@@ -2183,7 +2332,7 @@ void main() {
           CapturingUIDelegate.lastCreatedDelegate,
           MockWKWebView(),
           callbackMessage,
-          WKFrameInfo.pigeon_detached(isMainFrame: false, request: mockRequest),
+          _frameInfo(isMainFrame: false, request: mockRequest),
         );
 
         expect(message, callbackMessage);
@@ -2219,7 +2368,7 @@ void main() {
           CapturingUIDelegate.lastCreatedDelegate,
           MockWKWebView(),
           callbackMessage,
-          WKFrameInfo.pigeon_detached(isMainFrame: false, request: mockRequest),
+          _frameInfo(isMainFrame: false, request: mockRequest),
         );
 
         expect(message, callbackMessage);
@@ -2262,7 +2411,7 @@ void main() {
           MockWKWebView(),
           callbackMessage,
           callbackDefaultText,
-          WKFrameInfo.pigeon_detached(isMainFrame: false, request: mockRequest),
+          _frameInfo(isMainFrame: false, request: mockRequest),
         );
 
         expect(message, callbackMessage);
@@ -2354,55 +2503,34 @@ void main() {
             overrideConsoleScript.injectionTime,
             UserScriptInjectionTime.atDocumentStart,
           );
-          expect(overrideConsoleScript.source, '''
-var _flutter_webview_plugin_overrides = _flutter_webview_plugin_overrides || {
-  removeCyclicObject: function() {
-    const traversalStack = [];
-    return function (k, v) {
-      if (typeof v !== "object" || v === null) { return v; }
-      const currentParentObj = this;
-      while (
-        traversalStack.length > 0 &&
-        traversalStack[traversalStack.length - 1] !== currentParentObj
-      ) {
-        traversalStack.pop();
-      }
-      if (traversalStack.includes(v)) { return; }
-      traversalStack.push(v);
-      return v;
-    };
-  },
-  log: function (type, args) {
-    var message =  Object.values(args)
-        .map(v => typeof(v) === "undefined" ? "undefined" : typeof(v) === "object" ? JSON.stringify(v, _flutter_webview_plugin_overrides.removeCyclicObject()) : v.toString())
-        .map(v => v.substring(0, 3000)) // Limit msg to 3000 chars
-        .join(", ");
-
-    var log = {
-      level: type,
-      message: message
-    };
-
-    window.webkit.messageHandlers.fltConsoleMessage.postMessage(JSON.stringify(log));
-  }
-};
-
-let originalLog = console.log;
-let originalInfo = console.info;
-let originalWarn = console.warn;
-let originalError = console.error;
-let originalDebug = console.debug;
-
-console.log = function() { _flutter_webview_plugin_overrides.log("log", arguments); originalLog.apply(null, arguments) };
-console.info = function() { _flutter_webview_plugin_overrides.log("info", arguments); originalInfo.apply(null, arguments) };
-console.warn = function() { _flutter_webview_plugin_overrides.log("warning", arguments); originalWarn.apply(null, arguments) };
-console.error = function() { _flutter_webview_plugin_overrides.log("error", arguments); originalError.apply(null, arguments) };
-console.debug = function() { _flutter_webview_plugin_overrides.log("debug", arguments); originalDebug.apply(null, arguments) };
-
-window.addEventListener("error", function(e) {
-  log("error", e.message + " at " + e.filename + ":" + e.lineno + ":" + e.colno);
-});
-      ''');
+          expect(
+            overrideConsoleScript.source,
+            contains('if (window._flutter_webview_plugin_overrides)'),
+          );
+          expect(
+            overrideConsoleScript.source,
+            contains("['log', 'info', 'warn', 'error', 'debug']"),
+          );
+          expect(
+            overrideConsoleScript.source,
+            contains('original.apply(console, arguments)'),
+          );
+          expect(
+            overrideConsoleScript.source,
+            contains('overrides.log("error", [e.message'),
+          );
+          expect(
+            overrideConsoleScript.source,
+            contains('window.addEventListener("error", overrides.onError)'),
+          );
+          expect(
+            overrideConsoleScript.source,
+            contains('new MutationObserver(restoreErrorListener)'),
+          );
+          expect(
+            overrideConsoleScript.source,
+            contains('.observe(document, { childList: true })'),
+          );
         },
       );
 
@@ -2428,6 +2556,7 @@ window.addEventListener("error", function(e) {
           scriptMessageHandler,
           mockUserContentController,
           WKScriptMessage.pigeon_detached(
+            frameInfo: _frameInfo(isMainFrame: true),
             name: 'test',
             body: '{"level": "debug", "message": "Debug message"}',
           ),
@@ -2436,6 +2565,7 @@ window.addEventListener("error", function(e) {
           scriptMessageHandler,
           mockUserContentController,
           WKScriptMessage.pigeon_detached(
+            frameInfo: _frameInfo(isMainFrame: true),
             name: 'test',
             body: '{"level": "error", "message": "Error message"}',
           ),
@@ -2444,6 +2574,7 @@ window.addEventListener("error", function(e) {
           scriptMessageHandler,
           mockUserContentController,
           WKScriptMessage.pigeon_detached(
+            frameInfo: _frameInfo(isMainFrame: true),
             name: 'test',
             body: '{"level": "info", "message": "Info message"}',
           ),
@@ -2452,6 +2583,7 @@ window.addEventListener("error", function(e) {
           scriptMessageHandler,
           mockUserContentController,
           WKScriptMessage.pigeon_detached(
+            frameInfo: _frameInfo(isMainFrame: true),
             name: 'test',
             body: '{"level": "log", "message": "Log message"}',
           ),
@@ -2460,6 +2592,7 @@ window.addEventListener("error", function(e) {
           scriptMessageHandler,
           mockUserContentController,
           WKScriptMessage.pigeon_detached(
+            frameInfo: _frameInfo(isMainFrame: true),
             name: 'test',
             body: '{"level": "warning", "message": "Warning message"}',
           ),
@@ -2581,6 +2714,201 @@ window.addEventListener("error", function(e) {
   });
 
   group('WebKitJavaScriptChannelParams', () {
+    JavaScriptMessage receiveMessage(WKFrameInfo frame, {Object? body = 'hi'}) {
+      late WKScriptMessageHandler handler;
+      PigeonOverrides.wKScriptMessageHandler_new =
+          ({required didReceiveScriptMessage, dynamic observeValue}) {
+            handler = WKScriptMessageHandler.pigeon_detached(
+              didReceiveScriptMessage: didReceiveScriptMessage,
+            );
+            return handler;
+          };
+      late JavaScriptMessage received;
+      WebKitJavaScriptChannelParams(
+        name: 'Bridge',
+        onMessageReceived: (JavaScriptMessage message) => received = message,
+      );
+      handler.didReceiveScriptMessage(
+        handler,
+        MockWKUserContentController(),
+        WKScriptMessage.pigeon_detached(
+          name: 'Bridge',
+          body: body,
+          frameInfo: frame,
+        ),
+      );
+      return received;
+    }
+
+    test(
+      'uses the sending frame metadata instead of message payload fields',
+      () {
+        final JavaScriptMessage message = receiveMessage(
+          _frameInfo(
+            isMainFrame: false,
+            requestUrl: 'https://frame.example:8443/document',
+            securityOrigin: WKSecurityOrigin.pigeon_detached(
+              host: 'frame.example',
+              port: 8443,
+              securityProtocol: 'https',
+            ),
+          ),
+          body: <String, Object>{
+            'sourceUrl': 'https://forged.example/',
+            'sourceOrigin': 'https://forged.example',
+            'isMainFrame': true,
+          },
+        );
+        expect(message.sourceUrl, 'https://frame.example:8443/document');
+        expect(message.sourceOrigin, 'https://frame.example:8443');
+        expect(message.isMainFrame, isFalse);
+      },
+    );
+
+    for (final (label, scheme, host, port, url, expected)
+        in <(String, String, String, int, String?, String?)>[
+          (
+            'default HTTPS',
+            'https',
+            'example.com',
+            0,
+            'https://example.com/path',
+            'https://example.com',
+          ),
+          (
+            'explicit HTTPS default port',
+            'https',
+            'example.com',
+            443,
+            null,
+            'https://example.com',
+          ),
+          (
+            'explicit HTTP default port',
+            'http',
+            'example.com',
+            80,
+            null,
+            'http://example.com',
+          ),
+          (
+            'IPv6',
+            'http',
+            '[::1]',
+            8080,
+            'http://[::1]:8080/path',
+            'http://[::1]:8080',
+          ),
+          (
+            'IPv6 default port',
+            'http',
+            '[::1]',
+            0,
+            'http://[::1]/path',
+            'http://[::1]',
+          ),
+          (
+            'case and default port normalization',
+            'HTTPS',
+            'EXAMPLE.COM',
+            0,
+            'https://example.com:443/path',
+            'https://example.com',
+          ),
+          (
+            'opaque sandbox with a served URL',
+            '',
+            '',
+            0,
+            'https://trusted.example/frame',
+            'null',
+          ),
+          (
+            'inherited origin',
+            'https',
+            'parent.example',
+            8443,
+            'about:srcdoc',
+            'https://parent.example:8443',
+          ),
+          (
+            'ambiguous inherited default port',
+            'https',
+            'parent.example',
+            0,
+            'about:srcdoc',
+            null,
+          ),
+          (
+            'nil request',
+            'https',
+            'example.com',
+            8443,
+            null,
+            'https://example.com:8443',
+          ),
+          (
+            'explicit zero port',
+            'https',
+            'example.com',
+            0,
+            'https://example.com:0/path',
+            'https://example.com:0',
+          ),
+          (
+            'mismatched native URL',
+            'https',
+            'example.com',
+            0,
+            'https://other.example/path',
+            null,
+          ),
+          (
+            'unavailable scheme serialization',
+            'file',
+            '',
+            0,
+            'file:///tmp/document.html',
+            null,
+          ),
+          (
+            'invalid port',
+            'https',
+            'example.com',
+            65536,
+            'https://example.com/path',
+            null,
+          ),
+        ]) {
+      test('serializes $label from WKSecurityOrigin', () {
+        final JavaScriptMessage message = receiveMessage(
+          _frameInfo(
+            isMainFrame: true,
+            requestUrl: url,
+            securityOrigin: WKSecurityOrigin.pigeon_detached(
+              host: host,
+              port: port,
+              securityProtocol: scheme,
+            ),
+          ),
+        );
+        expect(message.sourceUrl, url);
+        expect(message.sourceOrigin, expected);
+        expect(message.isMainFrame, isTrue);
+      });
+    }
+
+    test('preserves a null body with unavailable request metadata', () {
+      final JavaScriptMessage message = receiveMessage(
+        _frameInfo(isMainFrame: false),
+        body: null,
+      );
+      expect(message.message, '(null)');
+      expect(message.sourceUrl, isNull);
+      expect(message.sourceOrigin, 'null');
+      expect(message.isMainFrame, isFalse);
+    });
+
     test('onMessageReceived', () async {
       late final WKScriptMessageHandler messageHandler;
 
@@ -2611,13 +2939,31 @@ window.addEventListener("error", function(e) {
       messageHandler.didReceiveScriptMessage(
         messageHandler,
         MockWKUserContentController(),
-        WKScriptMessage.pigeon_detached(name: 'name', body: 'myMessage'),
+        WKScriptMessage.pigeon_detached(
+          name: 'name',
+          body: 'myMessage',
+          frameInfo: _frameInfo(isMainFrame: true),
+        ),
       );
 
       expect(callbackMessage, 'myMessage');
     });
   });
 }
+
+WKFrameInfo _frameInfo({
+  required bool isMainFrame,
+  URLRequest? request,
+  String? requestUrl,
+  WKSecurityOrigin? securityOrigin,
+}) => WKFrameInfo.pigeon_detached(
+  isMainFrame: isMainFrame,
+  request: request,
+  requestUrl: requestUrl,
+  securityOrigin:
+      securityOrigin ??
+      WKSecurityOrigin.pigeon_detached(host: '', port: 0, securityProtocol: ''),
+);
 
 // Records the last created instance of itself.
 class CapturingNavigationDelegate extends WKNavigationDelegate {
@@ -2654,6 +3000,7 @@ class CapturingNavigationDelegate extends WKNavigationDelegate {
 // Records the last created instance of itself.
 class CapturingUIDelegate extends WKUIDelegate {
   CapturingUIDelegate({
+    super.onFileSelector,
     super.onCreateWebView,
     required super.requestMediaCapturePermission,
     super.runJavaScriptAlertPanel,
@@ -2673,6 +3020,39 @@ class CapturingUIDelegate extends WKUIDelegate {
   );
 }
 
+// Mockito keeps mutable interaction state on its otherwise immutable proxy.
+// ignore: must_be_immutable
+class WorldAwareUserContentController extends MockWKUserContentController {
+  final Set<String> worldChannels = {};
+
+  @override
+  Future<void> addScriptMessageHandlerInWorld(
+    WKScriptMessageHandler handler,
+    String name,
+    String worldName,
+  ) async {
+    if (!worldChannels.add('$worldName:$name')) {
+      throw StateError('Duplicate native handler in $worldName: $name');
+    }
+  }
+
+  @override
+  Future<void> removeScriptMessageHandlerInWorld(
+    String name,
+    String worldName,
+  ) async {
+    worldChannels.remove('$worldName:$name');
+  }
+
+  @override
+  Future<void> addUserScriptInWorld(
+    String source,
+    UserScriptInjectionTime injectionTime,
+    bool mainFrameOnly,
+    String worldName,
+  ) async {}
+}
+
 class CapturingUIScrollViewDelegate extends UIScrollViewDelegate {
   CapturingUIScrollViewDelegate({super.scrollViewDidScroll, super.observeValue})
     : super.pigeon_detached() {
@@ -2681,4 +3061,16 @@ class CapturingUIScrollViewDelegate extends UIScrollViewDelegate {
 
   static CapturingUIScrollViewDelegate lastCreatedDelegate =
       CapturingUIScrollViewDelegate();
+}
+
+// Mockito's proxy base records mutable interaction state.
+// ignore: must_be_immutable
+class FileSelectorWebView extends MockUIViewWKWebView {
+  bool fileSelectorEnabled = false;
+  @override
+  Future<bool> isFileSelectorSupported() async => true;
+  @override
+  Future<void> setFileSelectorEnabled(bool enabled) async {
+    fileSelectorEnabled = enabled;
+  }
 }

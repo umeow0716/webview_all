@@ -73,26 +73,46 @@ class CookieManagerHostApi {
     });
   }
 
-  Future<void> setCookie(int identifier, String url, String value) {
+  Future<void> setCookie(
+    int identifier,
+    String url,
+    String value, {
+    bool incognito = false,
+  }) {
     return _host.invoke<void>('CookieManager.setCookie', <String, Object?>{
+      if (incognito) 'incognito': true,
       'identifier': identifier,
       'url': url,
       'value': value,
     });
   }
 
-  Future<String> getCookies(int identifier, String url) async {
+  Future<String> getCookies(
+    int identifier,
+    String url, {
+    bool incognito = false,
+  }) async {
     return await _host.invoke<String>(
           'CookieManager.getCookies',
-          <String, Object?>{'identifier': identifier, 'url': url},
+          <String, Object?>{
+            'identifier': identifier,
+            'url': url,
+            if (incognito) 'incognito': true,
+          },
         ) ??
         '';
   }
 
-  Future<bool> removeAllCookies(int identifier) async {
+  Future<bool> removeAllCookies(
+    int identifier, {
+    bool incognito = false,
+  }) async {
     return await _host.invoke<bool>(
           'CookieManager.removeAllCookies',
-          <String, Object?>{'identifier': identifier},
+          <String, Object?>{
+            'identifier': identifier,
+            if (incognito) 'incognito': true,
+          },
         ) ??
         false;
   }
@@ -119,9 +139,72 @@ class WebViewHostApi {
 
   final _HostChannel _host;
 
-  Future<void> create(int instanceId) {
+  Future<void> stopLoading(int id) =>
+      _host.invoke<void>('WebView.stopLoading', {'instanceId': id});
+  Future<Map<Object?, Object?>> getNavigationHistory(int id) async =>
+      await _host.invoke<Map<Object?, Object?>>(
+        'WebView.getNavigationHistory',
+        {'instanceId': id},
+      ) ??
+      const {};
+  Future<bool> goToHistoryIndex(int id, int index) async =>
+      await _host.invoke<bool>('WebView.goToHistoryIndex', {
+        'instanceId': id,
+        'index': index,
+      }) ??
+      false;
+  Future<Map<Object?, Object?>?> findText(int id, String text, bool forward) =>
+      _host.invoke<Map<Object?, Object?>>('WebView.findText', {
+        'instanceId': id,
+        'text': text,
+        'forward': forward,
+      });
+  Future<void> clearFindMatches(int id) =>
+      _host.invoke<void>('WebView.clearFindMatches', {'instanceId': id});
+  Future<void> setPopupWindowPolicy(int id, int policy) => _host.invoke<void>(
+    'WebView.setPopupWindowPolicy',
+    {'instanceId': id, 'policy': policy},
+  );
+  Future<void> setFullscreenDelegateEnabled(int id, bool enabled) =>
+      _host.invoke<void>('WebView.setFullscreenDelegateEnabled', {
+        'instanceId': id,
+        'enabled': enabled,
+      });
+  Future<bool> exitFullscreen(int id) async =>
+      await _host.invoke<bool>('WebView.exitFullscreen', {'instanceId': id}) ??
+      false;
+  Future<Object?> invokeBrowserOperation(
+    int id,
+    String method,
+    Map<String, Object?> args,
+  ) => _host.invoke<Object?>('WebView.$method', {'instanceId': id, ...args});
+  Future<bool> clearNavigationHistory(int id) async =>
+      await _host.invoke<bool>('WebView.clearNavigationHistory', {
+        'instanceId': id,
+      }) ??
+      false;
+  Future<String?> saveNavigationState(int id) =>
+      _host.invoke<String>('WebView.saveNavigationState', {'instanceId': id});
+  Future<bool> restoreNavigationState(int id, String stateId) async =>
+      await _host.invoke<bool>('WebView.restoreNavigationState', {
+        'instanceId': id,
+        'stateId': stateId,
+      }) ??
+      false;
+  Future<void> releaseNavigationState(String stateId) => _host.invoke<void>(
+    'WebView.releaseNavigationState',
+    {'stateId': stateId},
+  );
+
+  Future<void> create(
+    int instanceId, {
+    bool incognito = false,
+    List<String> customSchemes = const [],
+  }) {
     return _host.invoke<void>('WebView.create', <String, Object?>{
       'instanceId': instanceId,
+      if (customSchemes.isNotEmpty) 'customSchemes': customSchemes,
+      if (incognito) 'incognito': true,
     });
   }
 
@@ -213,6 +296,19 @@ class WebViewHostApi {
     return _host.invoke<void>('WebView.reload', <String, Object?>{
       'instanceId': instanceId,
     });
+  }
+
+  Future<void> setDocumentStartScripts(
+    int instanceId,
+    List<String> scripts, {
+    List<String> documentEndScripts = const [],
+  }) {
+    return _host
+        .invoke<void>('WebView.setDocumentStartScripts', <String, Object?>{
+          'instanceId': instanceId,
+          'scripts': scripts,
+          if (documentEndScripts.isNotEmpty) 'endScripts': documentEndScripts,
+        });
   }
 
   Future<void> clearCache(int instanceId, bool includeDiskFiles) {
@@ -364,6 +460,15 @@ class WebSettingsHostApi {
     int instanceId,
     bool require,
   ) => _setting('setMediaPlaybackRequiresUserGesture', instanceId, require);
+
+  Future<void> setVerticalScrollBarEnabled(int instanceId, bool enabled) =>
+      _setting('setVerticalScrollBarEnabled', instanceId, enabled);
+
+  Future<void> setHorizontalScrollBarEnabled(int instanceId, bool enabled) =>
+      _setting('setHorizontalScrollBarEnabled', instanceId, enabled);
+
+  Future<void> setOverScrollEnabled(int instanceId, bool enabled) =>
+      _setting('setOverScrollEnabled', instanceId, enabled);
 
   Future<void> setSupportZoom(int instanceId, bool support) =>
       _setting('setSupportZoom', instanceId, support);

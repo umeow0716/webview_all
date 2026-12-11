@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webview_all_linux/src/linux_webview_constants.dart';
@@ -149,6 +149,402 @@ void main() {
       contains('webview_all_linux_host_apply_early_renderer_workaround'),
     );
   });
+
+  test(
+    'renderer loss ends fullscreen once and reports reload recovery',
+    () async {
+      final controller = LinuxWebViewController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      await controller.currentUrl();
+      WebViewFullscreenRequest? fullscreen;
+      var exits = 0;
+      final failures = <WebViewProcessFailure>[];
+      await controller.setFullscreenDelegate(
+        WebViewFullscreenDelegate(
+          onEnter: (request) {
+            fullscreen = request;
+          },
+          onExit: () {
+            exits++;
+          },
+        ),
+      );
+      await controller.setOnProcessFailed(failures.add);
+      await _emitLinuxWebViewEvent({
+        'type': 'fullscreenChanged',
+        'active': true,
+      });
+      await _flushAsyncEvents();
+      expect(fullscreen, isNotNull);
+      await _emitLinuxWebViewEvent({
+        'type': 'processFailed',
+        'nativeCode': 0,
+        'didCrash': true,
+      });
+      await _flushAsyncEvents();
+      expect(exits, 1);
+      expect(failures.single.recovery, WebViewProcessRecovery.reload);
+      expect(failures.single.didCrash, isTrue);
+      expect(await fullscreen!.exit(), isFalse);
+      await _emitLinuxWebViewEvent({
+        'type': 'fullscreenChanged',
+        'active': false,
+      });
+      await _flushAsyncEvents();
+      expect(exits, 1);
+      await controller.dispose();
+    },
+  );
+
+  test(
+    'selective clearing uses the selected native store and exact categories',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(onRootCall: calls.add);
+      final manager = LinuxWebViewDataManager(
+        const LinuxWebViewDataManagerCreationParams(webViewId: 42),
+      );
+      final result = await manager.clearWebsiteData(
+        dataTypes: {WebViewDataType.cookies, WebViewDataType.localStorage},
+      );
+      expect(result.isComplete, isTrue);
+      expect(calls, hasLength(1));
+      expect(calls.single.method, 'clearWebsiteData');
+      expect(calls.single.arguments, {
+        'webViewId': 42,
+        'dataTypes': [0, 2],
+      });
+    },
+  );
+
+  test(
+    'incognito sessions request an isolated native context at creation',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(onRootCall: calls.add);
+      final controller = LinuxWebViewController(
+        const LinuxWebViewControllerCreationParams(incognito: true),
+      );
+      await controller.currentUrl();
+      expect(
+        calls.singleWhere((call) => call.method == 'createWebView').arguments,
+        <String, Object?>{'incognito': true},
+      );
+      await controller.dispose();
+    },
+  );
+
+  test(
+    'download decisions and results remain independent of navigation',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(onInstanceCall: calls.add);
+      final controller = LinuxWebViewController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final requests = <WebViewDownloadRequest>[];
+      final progress = <WebViewDownloadProgress>[];
+      final results = <WebViewDownloadResult>[];
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (request) {
+            requests.add(request);
+            return const WebViewDownloadDecision.saveToFile('/tmp/chosen.txt');
+          },
+          onDownloadProgress: progress.add,
+          onDownloadResult: results.add,
+        ),
+      );
+      await _emitLinuxWebViewEvent(<String, Object?>{
+        'type': 'downloadRequest',
+        'id': '7',
+        'url': 'blob:download',
+        'suggestedFilename': 'report.txt',
+        'mimeType': 'text/plain',
+        'contentDisposition': 'attachment; filename=report.txt',
+      });
+      await _flushAsyncEvents();
+      expect(requests.single.contentLength, isNull);
+      expect(requests.single.suggestedFilename, 'report.txt');
+      expect(
+        requests.single.supportedActions,
+        WebViewDownloadAction.values.toSet(),
+      );
+      expect(
+        calls
+            .singleWhere((call) => call.method == 'completeDownloadRequest')
+            .arguments,
+        <String, Object?>{
+          'id': '7',
+          'action': 'saveToFile',
+          'path': '/tmp/chosen.txt',
+        },
+      );
+      await _emitLinuxWebViewEvent(<String, Object?>{
+        'type': 'downloadProgress',
+        'id': '7',
+        'bytesReceived': 12,
+      });
+      await _emitLinuxWebViewEvent(<String, Object?>{
+        'type': 'downloadResult',
+        'id': '7',
+        'status': 'completed',
+        'path': '/tmp/chosen.txt',
+      });
+      await _flushAsyncEvents();
+      expect(progress.single.totalBytes, isNull);
+      expect(progress.single.bytesReceived, 12);
+      expect(results.single.status, WebViewDownloadStatus.completed);
+      expect(results.single.path, '/tmp/chosen.txt');
+      expect(calls.where((call) => call.method == 'loadRequest'), isEmpty);
+      await controller.setDownloadDelegate(null);
+      expect(
+        calls
+            .where((call) => call.method == 'setDownloadDelegate')
+            .last
+            .arguments,
+        <String, Object?>{'enabled': false},
+      );
+      await controller.dispose();
+    },
+  );
+
+  test(
+    'download callback failures cancel instead of reloading the URL',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(onInstanceCall: calls.add);
+      final controller = LinuxWebViewController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final results = <WebViewDownloadResult>[];
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (_) => throw StateError('application failed'),
+          onDownloadResult: results.add,
+        ),
+      );
+      await _emitLinuxWebViewEvent(<String, Object?>{
+        'type': 'downloadRequest',
+        'id': '8',
+        'url': 'https://example.test/file',
+      });
+      await _flushAsyncEvents();
+      final args =
+          calls
+                  .singleWhere(
+                    (call) => call.method == 'completeDownloadRequest',
+                  )
+                  .arguments
+              as Map;
+      expect(args['action'], 'cancel');
+      expect(args['error'], contains('application failed'));
+      for (var i = 0; i < 2; i++) {
+        await _emitLinuxWebViewEvent(<String, Object?>{
+          'type': 'downloadResult',
+          'id': '8',
+          'status': 'failed',
+          'errorCode': 'download_decision_failed',
+        });
+      }
+      await _flushAsyncEvents();
+      expect(results, hasLength(1));
+      expect(results.single.status, WebViewDownloadStatus.failed);
+      expect(calls.where((call) => call.method == 'loadRequest'), isEmpty);
+      await controller.dispose();
+    },
+  );
+
+  test(
+    'replacing a delegate cancels pending decisions without replaying late replies',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(onInstanceCall: calls.add);
+      final controller = LinuxWebViewController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final decision = Completer<WebViewDownloadDecision>();
+      final oldResults = <WebViewDownloadResult>[];
+      final newResults = <WebViewDownloadResult>[];
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (_) => decision.future,
+          onDownloadResult: oldResults.add,
+        ),
+      );
+      await _emitLinuxWebViewEvent(<String, Object?>{
+        'type': 'downloadRequest',
+        'id': '9',
+        'url': 'https://example.test/file',
+      });
+      await _flushAsyncEvents();
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (_) => const WebViewDownloadDecision.cancel(),
+          onDownloadResult: newResults.add,
+        ),
+      );
+      await _flushAsyncEvents();
+      final decisions = calls
+          .where((call) => call.method == 'completeDownloadRequest')
+          .toList();
+      expect(decisions, hasLength(1));
+      expect((decisions.single.arguments as Map)['action'], 'cancel');
+      await _emitLinuxWebViewEvent(<String, Object?>{
+        'type': 'downloadResult',
+        'id': '9',
+        'status': 'cancelled',
+      });
+      await _flushAsyncEvents();
+      await controller.dispose();
+      expect(oldResults.single.status, WebViewDownloadStatus.cancelled);
+      expect(newResults, isEmpty);
+      decision.complete(const WebViewDownloadDecision.platformDefault());
+      await _flushAsyncEvents();
+      expect(
+        calls.where((call) => call.method == 'completeDownloadRequest'),
+        hasLength(1),
+      );
+      expect(oldResults, hasLength(1));
+    },
+  );
+
+  test(
+    'accepted downloads keep their original delegate after replacement',
+    () async {
+      final controller = LinuxWebViewController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final oldResults = <WebViewDownloadResult>[];
+      final newResults = <WebViewDownloadResult>[];
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (_) =>
+              const WebViewDownloadDecision.platformDefault(),
+          onDownloadResult: oldResults.add,
+        ),
+      );
+      await _emitLinuxWebViewEvent(<String, Object?>{
+        'type': 'downloadRequest',
+        'id': 'accepted',
+        'url': 'https://example.test/file',
+      });
+      await _flushAsyncEvents();
+      await controller.setDownloadDelegate(
+        WebViewDownloadDelegate(
+          onDownloadRequest: (_) => const WebViewDownloadDecision.cancel(),
+          onDownloadResult: newResults.add,
+        ),
+      );
+      await _emitLinuxWebViewEvent(<String, Object?>{
+        'type': 'downloadResult',
+        'id': 'accepted',
+        'status': 'completed',
+        'path': '/tmp/file',
+      });
+      await _flushAsyncEvents();
+      expect(oldResults.single.status, WebViewDownloadStatus.completed);
+      expect(newResults, isEmpty);
+      await controller.dispose();
+    },
+  );
+
+  test(
+    'environment options preserve omitted and explicit default paths',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(onRootCall: calls.add);
+
+      await LinuxWebViewController.ensureEnvironment();
+      await LinuxWebViewController.ensureEnvironment(
+        userDataPath: '',
+        cachePath: './cache',
+      );
+      await LinuxWebViewController.initializeEnvironment(
+        userDataPath: '/data/WebKit',
+        cachePath: '/cache/WebKit',
+      );
+
+      expect(calls.map((call) => call.method), <String>[
+        'ensureEnvironment',
+        'ensureEnvironment',
+        'initializeEnvironment',
+      ]);
+      expect(calls.map((call) => call.arguments), <Map<String, Object?>>[
+        <String, Object?>{'userDataPath': null, 'cachePath': null},
+        <String, Object?>{'userDataPath': '', 'cachePath': './cache'},
+        <String, Object?>{
+          'userDataPath': '/data/WebKit',
+          'cachePath': '/cache/WebKit',
+        },
+      ]);
+    },
+  );
+
+  test(
+    'rejects NUL in environment paths before native initialization',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(onRootCall: calls.add);
+
+      await expectLater(
+        LinuxWebViewController.ensureEnvironment(
+          userDataPath: '/data/\u0000rest',
+        ),
+        throwsArgumentError,
+      );
+      await expectLater(
+        LinuxWebViewController.initializeEnvironment(
+          cachePath: '/cache/\u0000rest',
+        ),
+        throwsArgumentError,
+      );
+      expect(calls, isEmpty);
+    },
+  );
+
+  test(
+    'channel events preserve metadata and keep legacy senders unknown',
+    () async {
+      final controller = LinuxWebViewController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      final messages = <JavaScriptMessage>[];
+      await controller.addJavaScriptChannel(
+        JavaScriptChannelParams(
+          name: 'Sender',
+          onMessageReceived: messages.add,
+        ),
+      );
+      for (final metadata in <Map<String, Object?>>[
+        <String, Object?>{
+          'sourceUrl': 'https://sender.example/after-pushState',
+          'sourceOrigin': 'https://sender.example',
+          'isMainFrame': true,
+        },
+        <String, Object?>{
+          'sourceUrl': 'about:srcdoc',
+          'sourceOrigin': 'null',
+          'isMainFrame': false,
+        },
+        <String, Object?>{},
+      ]) {
+        await _emitLinuxWebViewEvent(<String, Object?>{
+          'type': 'javaScriptChannelMessage',
+          'channelName': 'Sender',
+          'message': '{"sourceUrl":"https://forged.example"}',
+          ...metadata,
+        });
+        await _flushAsyncEvents();
+        expect(messages.last.sourceUrl, metadata['sourceUrl']);
+        expect(messages.last.sourceOrigin, metadata['sourceOrigin']);
+        expect(messages.last.isMainFrame, metadata['isMainFrame']);
+      }
+      expect(messages, hasLength(3));
+      await controller.dispose();
+    },
+  );
 
   test('registerWith sets the Linux WebView platform implementation', () {
     final WebViewPlatform? previousInstance = WebViewPlatform.instance;
@@ -353,6 +749,32 @@ void main() {
       containsPair('clipHeight', 160),
     );
   });
+
+  test(
+    'normalizes rounded clip radii before sending native geometry',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(onInstanceCall: calls.add);
+      final controller = LinuxWebViewController(
+        const PlatformWebViewControllerCreationParams(),
+      );
+      await controller.setFrame(
+        const Rect.fromLTWH(0, 0, 100, 80),
+        roundedClips: <RRect>[
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(0, 0, 100, 80),
+            const Radius.circular(100),
+          ),
+        ],
+        visible: true,
+      );
+      final frame = calls.singleWhere((call) => call.method == 'setFrame');
+      expect((frame.arguments as Map)['roundedClips'], <List<double>>[
+        <double>[0, 0, 100, 80, 40, 40, 40, 40, 40, 40, 40, 40],
+      ]);
+      await controller.dispose();
+    },
+  );
 
   testWidgets('keeps full native geometry at the Flutter viewport edge', (
     WidgetTester tester,
@@ -610,7 +1032,7 @@ void main() {
     expect(arguments['clipHeight'], 600);
   });
 
-  testWidgets('hides native view for non-rectangular ancestor clips', (
+  testWidgets('supports oval clips and hides unsupported ancestor clips', (
     WidgetTester tester,
   ) async {
     final List<MethodCall> calls = <MethodCall>[];
@@ -652,7 +1074,7 @@ void main() {
     expect(
       (calls.lastWhere((MethodCall call) => call.method == 'setFrame').arguments
           as Map<Object?, Object?>)['visible'],
-      isFalse,
+      isTrue,
     );
 
     clipBuilder = (Widget child) => ClipRSuperellipse(
@@ -714,6 +1136,243 @@ void main() {
     expect(arguments['y'], 30);
     expect(arguments['width'], 100);
     expect(arguments['height'], 80);
+  });
+
+  for (final double displayDpr in <double>[1, 2]) {
+    testWidgets(
+      'tracks custom app scaling independently of display DPR $displayDpr',
+      (WidgetTester tester) async {
+        tester.view.devicePixelRatio = displayDpr;
+        tester.view.physicalSize = Size(800 * displayDpr, 600 * displayDpr);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+
+        final calls = <MethodCall>[];
+        _mockLinuxWebViewCreation(onInstanceCall: calls.add);
+        final controller = LinuxWebViewController(
+          const PlatformWebViewControllerCreationParams(),
+        );
+        final widget = LinuxWebViewWidget(
+          PlatformWebViewWidgetCreationParams(controller: controller),
+        );
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          final disposal = controller.dispose();
+          await tester.pump();
+          await disposal;
+        });
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: Transform.translate(
+                offset: const Offset(20, 30),
+                child: SizedBox(
+                  width: 100,
+                  height: 80,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: Builder(builder: widget.build),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        for (final double appScale in <double>[1.5, 0.75, 1]) {
+          final double renderDpr = displayDpr * appScale;
+          tester.binding.renderViews.single.configuration = ViewConfiguration(
+            physicalConstraints: BoxConstraints.tight(tester.view.physicalSize),
+            logicalConstraints: BoxConstraints.tight(
+              tester.view.physicalSize / renderDpr,
+            ),
+            devicePixelRatio: renderDpr,
+          );
+          await tester.pump();
+          final frame = calls.lastWhere(
+            (call) =>
+                call.method == 'setFrame' &&
+                (call.arguments as Map)['visible'] == true,
+          );
+          final args = frame.arguments as Map;
+          expect(args['x'], 20 * appScale);
+          expect(args['y'], 30 * appScale);
+          expect(args['width'], 100 * appScale);
+          expect(args['height'], 80 * appScale);
+          expect(args['clipX'], 20 * appScale);
+          expect(args['clipY'], 30 * appScale);
+          expect(args['clipWidth'], 100 * appScale);
+          expect(args['clipHeight'], 80 * appScale);
+          expect(args['roundedClips'], <List<double>>[
+            <double>[
+              20 * appScale,
+              30 * appScale,
+              120 * appScale,
+              110 * appScale,
+              for (var corner = 0; corner < 8; corner++) 8 * appScale,
+            ],
+          ]);
+        }
+      },
+    );
+  }
+
+  for (final bool nested in <bool>[false, true]) {
+    for (final bool opaque in <bool>[true, false]) {
+      testWidgets('tracks route coverage with opaque=$opaque, nested=$nested', (
+        tester,
+      ) async {
+        final calls = <MethodCall>[];
+        _mockLinuxWebViewCreation(onInstanceCall: calls.add);
+        final controller = LinuxWebViewController(
+          const PlatformWebViewControllerCreationParams(),
+        );
+        addTearDown(() async {
+          await tester.pumpWidget(const SizedBox.shrink());
+          final disposal = controller.dispose();
+          await tester.pump();
+          await disposal;
+        });
+        final widget = LinuxWebViewWidget(
+          PlatformWebViewWidgetCreationParams(controller: controller),
+        );
+        final navigatorKey = GlobalKey<NavigatorState>();
+        late BuildContext routeContext;
+        Widget buildWebView(BuildContext context) {
+          routeContext = context;
+          return SizedBox(width: 100, height: 80, child: widget.build(context));
+        }
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorKey: navigatorKey,
+            home: nested
+                ? Navigator(
+                    onGenerateRoute: (_) =>
+                        MaterialPageRoute<void>(builder: buildWebView),
+                  )
+                : Builder(builder: buildWebView),
+          ),
+        );
+        await tester.pumpAndSettle();
+        bool nativeVisible() =>
+            (calls.lastWhere((call) => call.method == 'setFrame').arguments
+                as Map)['visible'] ==
+            true;
+        expect(nativeVisible(), isTrue);
+        final navigator = navigatorKey.currentState!;
+        final covered = navigator.push<void>(
+          PageRouteBuilder<void>(
+            opaque: opaque,
+            transitionDuration: Duration.zero,
+            reverseTransitionDuration: Duration.zero,
+            pageBuilder: (_, _, _) => const SizedBox.expand(),
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (nested) expect(ModalRoute.of(routeContext)!.isCurrent, isTrue);
+        expect(nativeVisible(), !opaque);
+        navigator.pop();
+        await tester.pumpAndSettle();
+        await covered;
+        expect(nativeVisible(), isTrue);
+      });
+    }
+  }
+
+  testWidgets('hides behind an opaque OverlayEntry and restores on removal', (
+    tester,
+  ) async {
+    final calls = <MethodCall>[];
+    _mockLinuxWebViewCreation(onInstanceCall: calls.add);
+    final controller = LinuxWebViewController(
+      const PlatformWebViewControllerCreationParams(),
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      final disposal = controller.dispose();
+      await tester.pump();
+      await disposal;
+    });
+    final widget = LinuxWebViewWidget(
+      PlatformWebViewWidgetCreationParams(controller: controller),
+    );
+    late BuildContext routeContext;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) {
+            routeContext = context;
+            return SizedBox(
+              width: 100,
+              height: 80,
+              child: widget.build(context),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    bool nativeVisible() =>
+        (calls.lastWhere((call) => call.method == 'setFrame').arguments
+            as Map)['visible'] ==
+        true;
+    expect(nativeVisible(), isTrue);
+    final cover = OverlayEntry(
+      opaque: true,
+      builder: (_) => const ColoredBox(color: Colors.white),
+    );
+    Overlay.of(routeContext).insert(cover);
+    await tester.pumpAndSettle();
+    expect(ModalRoute.of(routeContext)!.isCurrent, isTrue);
+    expect(nativeVisible(), isFalse);
+    cover.remove();
+    cover.dispose();
+    await tester.pumpAndSettle();
+    expect(nativeVisible(), isTrue);
+    // Retaining an unchanged layer across later frames must keep it visible.
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(nativeVisible(), isTrue);
+  });
+
+  testWidgets('disabling tickers on the current route keeps the view visible', (
+    tester,
+  ) async {
+    final calls = <MethodCall>[];
+    _mockLinuxWebViewCreation(onInstanceCall: calls.add);
+    final controller = LinuxWebViewController(
+      const PlatformWebViewControllerCreationParams(),
+    );
+    addTearDown(() async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      final disposal = controller.dispose();
+      await tester.pump();
+      await disposal;
+    });
+    final widget = LinuxWebViewWidget(
+      PlatformWebViewWidgetCreationParams(controller: controller),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TickerMode(
+          enabled: false,
+          child: SizedBox(
+            width: 100,
+            height: 80,
+            child: Builder(builder: widget.build),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      (calls.lastWhere((call) => call.method == 'setFrame').arguments
+          as Map)['visible'],
+      isTrue,
+    );
   });
 
   testWidgets('hides native view for unsupported transforms', (
@@ -1258,9 +1917,69 @@ void main() {
         .clearAllWebsiteData();
 
     expect(result.isComplete, isTrue);
-    expect(rootCalls, hasLength(1));
-    expect(rootCalls.single.method, 'clearAllWebsiteData');
+    expect(rootCalls.map((call) => call.method), <String>[
+      'ensureEnvironment',
+      'clearAllWebsiteData',
+    ]);
+    expect(rootCalls.first.arguments, <String, Object?>{
+      'userDataPath': null,
+      'cachePath': null,
+    });
   });
+
+  test(
+    'website-data manager can select directories without a WebView',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(onRootCall: calls.add);
+      final manager = LinuxWebViewDataManager(
+        const LinuxWebViewDataManagerCreationParams(
+          userDataPath: '/data/WebKit',
+          cachePath: '/cache/WebKit',
+        ),
+      );
+
+      final result = await manager.clearAllWebsiteData();
+
+      expect(result.isComplete, isTrue);
+      expect(calls.map((call) => call.method), <String>[
+        'ensureEnvironment',
+        'clearAllWebsiteData',
+      ]);
+      expect(calls.first.arguments, <String, Object?>{
+        'userDataPath': '/data/WebKit',
+        'cachePath': '/cache/WebKit',
+      });
+    },
+  );
+
+  test(
+    'website-data cleanup stops when environment options conflict',
+    () async {
+      final calls = <MethodCall>[];
+      _mockLinuxWebViewCreation(
+        onRootCall: (call) {
+          calls.add(call);
+          if (call.method == 'ensureEnvironment') {
+            throw PlatformException(code: 'environment_configuration_conflict');
+          }
+        },
+      );
+      final manager = LinuxWebViewDataManager(
+        const LinuxWebViewDataManagerCreationParams(userDataPath: '/another'),
+      );
+
+      final result = await manager.clearAllWebsiteData();
+
+      expect(result.clearedDataTypes, isEmpty);
+      expect(result.failures.keys.toSet(), WebViewDataType.values.toSet());
+      expect(
+        result.failures.values,
+        everyElement(contains('environment_configuration_conflict')),
+      );
+      expect(calls.single.method, 'ensureEnvironment');
+    },
+  );
 
   test('invokes asynchronous JavaScript and correlates its result', () async {
     final List<MethodCall> calls = <MethodCall>[];

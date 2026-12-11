@@ -3,7 +3,7 @@ title: Windows
 description: WebView2 实现、运行时设置、API 和限制。
 ---
 
-Windows 由 `webview_all_windows 1.4.0` 提供，底层使用 Microsoft Edge WebView2。
+Windows 由 `webview_all_windows` 提供，底层使用 Microsoft Edge WebView2。
 
 | 项 | 值 |
 | --- | --- |
@@ -24,16 +24,20 @@ await WindowsWebViewController.ensureEnvironment(
 final version = await WindowsWebViewController.getWebViewVersion();
 ```
 
-需要自定义用户数据目录、浏览器路径或启动参数时，应在创建 controller 前调用。
-参数相同的多次调用（包括环境仍在创建时发起的并发调用）会合并并复用共享环境；参数冲突时会返回
-`environment_configuration_conflict`，不会静默切换数据区。旧的
-`initializeEnvironment` 保留给明确要求只能初始化一次的调用方。
+需要自定义用户数据目录、浏览器路径或启动参数时，应在首次查询会话能力、创建 controller、操作
+Cookie 或清理网站数据前调用。`WebViewSession.getCapabilities()` 为检测原生 InPrivate 能力会按需初始化共享环境。从 1.4.7 起，所有参数均为 `null` 时复用已选环境，
+包括仍在创建中的环境；尚无环境时才初始化默认配置。显式传参代表完整配置，其中
+省略或空字符串路径表示平台默认目录。相同配置可重复调用，配置冲突时返回
+`environment_configuration_conflict`。旧的 `initializeEnvironment` 保留用于严格的
+一次性初始化。
 
 环境初始化只检查 WebView2 Runtime 和 profile。图形捕获、Direct3D 与
 Windows Composition 会推迟到首个 controller 创建时初始化，
 `ensureEnvironment` 不会再被无关的渲染能力拦截。
 
-网站数据清理也可以直接携带环境参数，不会启动图形捕获或创建 Flutter 纹理：
+默认 `WebViewCookieManager` 和 `WebViewDataManager` 自动使用已选环境，无需
+重复传参。网站数据清理不会启动图形捕获或创建 Flutter 纹理；如果它是首次操作，
+也可直接携带环境参数：
 
 ```dart
 final manager = WebViewDataManager.fromPlatformCreationParams(
@@ -43,6 +47,9 @@ final manager = WebViewDataManager.fromPlatformCreationParams(
 );
 final result = await manager.clearAllWebsiteData();
 ```
+
+默认 Cookie manager 支持在创建页面前设置会话 Cookie。会话 Cookie 仍随原生浏览器
+会话结束而失效；需要跨应用启动保留的 Cookie 应设置过期时间。
 
 controller 初始化失败时，组件中心会显示错误和恢复操作：
 
@@ -78,6 +85,10 @@ DevTools 默认配置及显式配置均会在首次导航前应用，初始化
 `ICoreWebView2_4` 下载监听。不支持的限制返回 `not_supported`；原生调用失败
 返回 `method_failed`，错误详情包含设置名称和 HRESULT。
 
+从 1.4.8 起，可通过公共[下载代理](/webview_all/zh/guides/downloads/)由应用选择
+保存目标并获取下载进度、结果。`downloadsEnabled` 控制是否允许下载，不代表打开
+下载窗口。离屏原生 WebView 的下载面板无法可靠显示，需要保存提示时请由应用提供交互。
+
 | 值 | 行为 |
 | --- | --- |
 | `allow` | 允许 popup 新窗口。 |
@@ -88,7 +99,7 @@ DevTools 默认配置及显式配置均会在首次导航前应用，初始化
 
 | API | 作用 |
 | --- | --- |
-| `ensureEnvironment` | 幂等创建或复用配置一致的共享 WebView2 环境。 |
+| `ensureEnvironment` | 复用已选共享环境；显式配置必须一致。 |
 | `openDevTools` | 打开 WebView2 DevTools。 |
 | `suspend` / `resume` | 暂停/恢复 WebView。 |
 | `setPopupWindowPolicy` | 运行时修改 popup 策略。 |
@@ -105,7 +116,7 @@ WebView 行为，不是隔离不可信内容的完整安全沙箱。
 
 `onNavigationRequest` 会覆盖 controller 加载以及页面内容触发的 WebView2 主 frame 导航，包括 redirect 和 `sameWindow` popup。controller 请求在原生分发前完成判断，因此会保留自定义 method、headers 和 body；页面导航通过取消后等待异步 Dart 决策、放行后重放来实现，策略性取消不会触发 `onWebResourceError`。
 
-本地文件和 Flutter asset 会使用每个 controller 独立的随机 HTTPS host。路径会先规范化，asset 路径穿越和逃出 bundle 的符号链接会被拒绝，跨 origin 访问默认禁止，切换到无关的远程或 inline 内容前会清理映射。
+每个控制器会为本地文件目录和 Flutter 资源包分配独立的 HTTPS 地址。映射随控制器保留，前进、回退和重新加载都可以重新打开本地页面。加载前会规范化路径，拒绝跨源访问，以及超出 Flutter 资源包的路径和符号链接。
 
 ## 资源生命周期
 
@@ -169,17 +180,28 @@ await manager.setWindowsCookie(
 
 ## 限制
 
+- `loadHtmlString` 通过 WebView2 `NavigateToString` 加载最多 2MB 的 HTML。
+  `baseUrl` 只用于解析相对链接，不改变文档 origin。加载被拒绝时抛出
+  `PlatformException`，错误码为 `method_failed`，`details['hresult']` 包含
+  原生错误码。更大的本地文档可使用 `loadFile` 或资源代理加载。
 - 目标机器必须有 WebView2 Runtime。
 - WebAuthn 可用性由 WebView2 Runtime、Windows 和凭据提供方决定；
   [WebView2 上游问题](https://github.com/MicrosoftEdge/WebView2Feedback/issues/5663)
   记录了 Windows Server 和虚拟化环境中的失败反馈。
 - 滚动条和 overscroll 通过 CSS 注入实现。
-- 自定义环境参数应早于 controller 创建，或通过 `WindowsWebViewDataManagerCreationParams` 将相同参数传给数据清理操作。
+- 自定义环境应在首次创建 controller、操作 Cookie 或清理网站数据前配置。默认 manager 复用该环境；显式 manager 参数必须与它一致。切换目录不会自动迁移已有网站数据。
 - WebView2 environment、composition texture 或帧捕获启动失败时会返回
   `PlatformException`，不再因原生断言终止进程。
 - Windows 初始化异常包含稳定的失败阶段、HRESULT、远程会话标记，并在可用时
-  包含检测到的 WebView2 Runtime 版本，详见[错误与限制](/zh/reference/errors-and-limits/)。
+  包含检测到的 WebView2 Runtime 版本，详见[错误与限制](/webview_all/zh/reference/errors-and-limits/)。
 - 初始化支持幂等重试；显式释放或 finalizer 兜底时，native channel、event
   subscription、stream 和 delegate 都只清理一次。
 - surface resize 使用代际校验并跟随运行中的显示器和 DPI 变化，旧任务不会
   覆盖当前 texture 尺寸。
+
+## 输入法与原生弹出层
+
+组件会同步原生 WebView2 的位置、尺寸和 DPI，使输入法候选框跟随网页光标，
+并处理组件移动、等比缩放和隐藏恢复。Flutter 旋转、非等比或透视变换下的原生弹出位置
+可能不精确，插件会打印说明并继续显示页面。直接使用底层 `Webview` 时，
+保留自动 `scaleFactor` 可获得准确定位。

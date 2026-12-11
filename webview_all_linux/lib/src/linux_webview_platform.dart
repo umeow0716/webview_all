@@ -34,10 +34,30 @@ class LinuxWebViewPlatform extends WebViewPlatform {
   }
 
   @override
+  PlatformWebViewProfileManager createPlatformWebViewProfileManager() =>
+      PlatformWebViewProfileManager.channel('com.abandoft.webview_all_linux');
+
+  @override
   bool get supportsOffscreenWebViews => true;
 
   @override
   bool get supportsProxyOverride => true;
+
+  @override
+  Set<WebViewSessionMode> get supportedSessionModes =>
+      WebViewSessionMode.values.toSet();
+
+  @override
+  Future<WebViewSessionCapabilities> getSessionCapabilities() async =>
+      WebViewSessionCapabilities(
+        supportedModes: supportedSessionModes,
+        canClose: true,
+        incognitoSupport: WebViewIncognitoSupport.nativeStore,
+        scopedCookies: true,
+        scopedWebsiteData: true,
+        relatedControllers: true,
+        namedProfiles: true,
+      );
 
   static void registerWith() {
     WebViewPlatform.instance = LinuxWebViewPlatform();

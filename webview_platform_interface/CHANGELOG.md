@@ -1,3 +1,115 @@
+## 1.5.5
+
+* iOS: Fix WebViews failing when reusing an engine after a scene disconnects.
+* iOS/macOS: Prevent crashes from title or other property changes after engine teardown.
+* iOS/macOS: Prevent crashes from JavaScript channel messages after engine teardown.
+* Windows: Fix a crash when closing an app window with a WebView still open.
+* OHOS: Fix `setJavaScriptMode` completing before the new setting takes effect.
+* OHOS: Preserve scrollbar settings across page loads and document rewrites.
+* OHOS: Support toggling the bounce effect at page edges.
+* OHOS: Fix a hang on the first page load.
+
+## 1.5.4
+
+* Remove Material deprecation warnings on Flutter 3.50+.
+* OHOS: Fix a false positive in static analysis of platform views with standard Flutter.
+
+## 1.5.3
+
+* Fix resource stream cleanup stalling WebView session closure.
+* Fix files being left open when a resource request is cancelled.
+* Web: Fix JavaScript execution and scrolling in sandboxed HTML.
+* Web: Fix missing page completion callbacks.
+* Android: Fix navigation hangs when a WebView session ends.
+* Android: Cancel app-handled resource requests when the WebView renderer exits.
+* Android: Preserve WebView renderer exit notifications during session cleanup.
+* Android: Document the use of device pixels for scroll coordinates.
+* Linux: Fix repeated URL change notifications.
+* Linux: Fix errors when handling JavaScript alerts and confirmation dialogs.
+* Linux: Fix WebView visibility on Wayland with Flutter 3.50 and later.
+* Linux: Fix build compatibility with Clang 14 and GLib 2.72.
+* Windows: Fix POST requests with an empty body.
+* Windows: Fix navigation to and from local files.
+* iOS/macOS: Fix missing JavaScript console callbacks in release builds.
+* iOS/macOS: Fix a potential crash if a JavaScript call completes while the app is closing.
+* iOS/macOS: Fix a potential crash if a page search completes while the app is closing.
+* iOS/macOS: Fix a potential crash when cookie or website data operations finish while the app is closing.
+* iOS/macOS: Fix a potential crash when certificate validation finishes while the app is closing.
+
+## 1.5.2
+
+* Fix a potential app crash when the Android WebView renderer exits.
+* Cancel pending JavaScript calls when the Android WebView renderer exits.
+* Apply the configured timeout to the entire isolated JavaScript call.
+* Add configurable timeouts for app-provided resources requested by web pages.
+
+## 1.5.1
+
+* Add native page zoom on iOS, macOS, Windows, and Linux.
+* Add Android controls for algorithmic darkening, DOM storage, and cache policy.
+* Add an example for rewriting selected webpage form requests.
+
+## 1.5.0
+
+* Add asynchronous JavaScript communication, user script injection, and isolated execution worlds.
+* Add load controls, navigation history and state, text search, and renderer failure notifications.
+* Add unified file selection, fullscreen and media controls, and native child-window handling.
+* Add named profile management and related private pages with shared session data.
+* Add configurable screenshots and PDFs, page archives, and system printing.
+* Add native content rules, request delegates, and declared custom schemes.
+* Extend cookie attributes and add scoped website-data management.
+* Fix Windows session cookies disappearing before the first page loads.
+* Fix Windows website data queries ignoring custom data directories.
+* Fix misplaced IME candidate windows and incorrect clicks after moving Windows WebViews.
+* Fix Linux reporting errors for scripts that return Promises when no result is requested.
+* Require iOS 14 or macOS 11 and later.
+* Add documentation for 1.5.x and a black, white, and gold theme.
+
+## 1.4.12
+
+* Fix Linux WebViews unexpectedly disappearing inside rectangular, rounded, or oval clipping containers.
+
+## 1.4.11
+
+* Fix Windows `loadHtmlString` reporting success when HTML loading fails.
+
+## 1.4.10
+
+* Add resource delegates for on-demand local files and byte-range responses.
+* Fix potential iOS and macOS crashes when authentication or page callbacks return invalid responses.
+* Add optional iOS gesture policies to work around some cases of unresponsive touch input.
+
+## 1.4.9
+
+* Add private WebView sessions and session data management APIs.
+* Add an `onTitleChange` callback for page title changes.
+
+## 1.4.8
+
+* Add download delegates with platform-supported save targets, progress updates, and results.
+* Preserve existing files during same-name Linux downloads and prevent false page loading errors.
+* Fix WebView alignment with custom application scaling and hide covered WebViews during page navigation on Linux.
+* Fix failed attachment downloads for custom-header and POST requests on Linux and Web.
+
+## 1.4.7
+
+* Support custom website data and cache directories on Linux.
+* Fix website data cleanup with custom data directories on Windows.
+
+## 1.4.6
+
+* Fix JavaScript message sender information being lost after document rewrites on Linux.
+* Fix scroll callbacks stopping after document rewrites on Linux, Windows, and Web.
+* Fix script execution timeouts in sandboxed Web pages and media permission requests hanging after document rewrites.
+* Fix forwarding of uncaught JavaScript errors on iOS and macOS.
+
+## 1.4.5
+
+* Raise the minimum supported OHOS version to API 22.
+* Add JavaScript message sender information across platforms, where supported.
+* Fix stale JavaScript results and operations hanging when a view is removed on OHOS.
+* Improve OHOS runtime settings, scrolling, and website data cleanup, and add document-start user scripts.
+
 ## 1.4.4
 
 * Add raw web-resource capture APIs, including platform support reporting and lazy response-body access.

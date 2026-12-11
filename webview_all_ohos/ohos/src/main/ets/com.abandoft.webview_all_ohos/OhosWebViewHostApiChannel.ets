@@ -98,6 +98,7 @@ export class OhosWebViewHostApiChannel implements MethodCallHandler {
   }
 
   dispose(): void {
+    this.webViewApi.clearNavigationStates();
     this.channel.setMethodCallHandler(null);
   }
 
@@ -117,20 +118,20 @@ export class OhosWebViewHostApiChannel implements MethodCallHandler {
           result.success(null);
           return;
         case 'CookieManager.setCookie':
-          this.cookieManagerApi.setCookie(call.argument('identifier'), call.argument('url'), call.argument('value'));
+          this.cookieManagerApi.setCookie(call.argument('identifier'), call.argument('url'), call.argument('value'), call.argument('incognito') ?? false);
           result.success(null);
           return;
         case 'CookieManager.getCookies':
           this.cookieManagerApi.getCookies(
             call.argument('identifier'),
             call.argument('url'),
-            new MethodResultAdapter<string>(result)
+            new MethodResultAdapter<string>(result), call.argument('incognito') ?? false
           );
           return;
         case 'CookieManager.removeAllCookies':
           this.cookieManagerApi.removeAllCookies(
             call.argument('identifier'),
-            new MethodResultAdapter<boolean>(result)
+            new MethodResultAdapter<boolean>(result), call.argument('incognito') ?? false
           );
           return;
         case 'CookieManager.setAcceptThirdPartyCookies':
@@ -141,17 +142,25 @@ export class OhosWebViewHostApiChannel implements MethodCallHandler {
           result.success(null);
           return;
         case 'WebView.create':
-          this.webViewApi.create(call.argument('instanceId'));
+          this.webViewApi.create(call.argument('instanceId'), call.argument('incognito') ?? false, call.argument('customSchemes') ?? []);
+          result.success(null);
+          return;
+        case 'WebView.closeSession':
+          this.webViewApi.closeSession(call.argument('instanceId'));
+          result.success(null);
+          return;
+        case 'WebView.configureResources':
+          this.webViewApi.configureResources(call.argument('instanceId'), call.argument('channel'),
+            call.argument('host'), call.argument('enabled'), call.argument('requestTimeoutMillis') ?? 30000);
           result.success(null);
           return;
         case 'WebView.loadData':
-          this.webViewApi.loadData(
+          this.finishPromise(result, this.webViewApi.loadData(
             call.argument('instanceId'),
             call.argument('data'),
             call.argument('mimeType'),
             call.argument('encoding')
-          );
-          result.success(null);
+          ));
           return;
         case 'WebView.loadDataWithBaseUrl':
           this.finishPromise(result, this.webViewApi.loadDataWithBaseUrl(
@@ -181,21 +190,88 @@ export class OhosWebViewHostApiChannel implements MethodCallHandler {
           this.finishPromise(result, this.webViewApi.getUrl(call.argument('instanceId')));
           return;
         case 'WebView.canGoBack':
-          result.success(this.webViewApi.canGoBack(call.argument('instanceId')));
+          this.finishPromise(result, this.webViewApi.canGoBack(call.argument('instanceId')));
           return;
         case 'WebView.canGoForward':
-          result.success(this.webViewApi.canGoForward(call.argument('instanceId')));
+          this.finishPromise(result, this.webViewApi.canGoForward(call.argument('instanceId')));
           return;
         case 'WebView.goBack':
-          this.webViewApi.goBack(call.argument('instanceId'));
-          result.success(null);
+          this.finishPromise(result, this.webViewApi.goBack(call.argument('instanceId')));
           return;
         case 'WebView.goForward':
-          this.webViewApi.goForward(call.argument('instanceId'));
+          this.finishPromise(result, this.webViewApi.goForward(call.argument('instanceId')));
+          return;
+        case 'WebView.stopLoading':
+          this.finishPromise(result, this.webViewApi.stopLoading(call.argument('instanceId')));
+          return;
+        case 'WebView.getNavigationHistory':
+          this.finishPromise(result, this.webViewApi.getNavigationHistory(call.argument('instanceId')));
+          return;
+        case 'WebView.goToHistoryIndex':
+          this.finishPromise(result, this.webViewApi.goToHistoryIndex(call.argument('instanceId'), call.argument('index')));
+          return;
+        case 'WebView.findText':
+          this.finishPromise(result, this.webViewApi.findText(call.argument('instanceId'), call.argument('text'), call.argument('forward')));
+          return;
+        case 'WebView.clearFindMatches':
+          this.finishPromise(result, this.webViewApi.clearFindMatches(call.argument('instanceId')));
+          return;
+        case 'WebView.setPopupWindowPolicy':
+          this.webViewApi.setPopupWindowPolicy(call.argument('instanceId'), call.argument('policy'));
           result.success(null);
           return;
+        case 'WebView.setFullscreenDelegateEnabled':
+          this.webViewApi.setFullscreenDelegateEnabled(call.argument('instanceId'), call.argument('enabled'));
+          result.success(null);
+          return;
+        case 'WebView.exitFullscreen':
+          result.success(this.webViewApi.exitFullscreen(call.argument('instanceId')));
+          return;
+        case 'WebView.clearNavigationHistory':
+          this.finishPromise(result, this.webViewApi.clearNavigationHistory(call.argument('instanceId')));
+          return;
+        case 'WebView.printPage':
+          this.finishPromise(result, this.webViewApi.printPage(call.argument('instanceId'), call.argument('jobName')));
+          return;
+        case 'WebView.supportsCustomSchemes':
+          result.success(this.webViewApi.supportsCustomSchemes(call.argument('instanceId'), call.argument('schemes'))); return;
+        case 'WebView.configureNetworkBridge':
+          result.success(this.webViewApi.configureNetworkBridge(call.argument('instanceId'), call.argument('channel'), call.argument('schemes'), call.argument('enabled') === true)); return;
+        case 'WebView.setContentRules':
+          result.success(this.webViewApi.setContentRules(call.argument('instanceId'), call.argument('rules'))); return;
+        case 'WebView.takeScreenshot':
+          this.finishPromise(result, this.webViewApi.takeScreenshot(call.argument('instanceId'))); return;
+        case 'WebView.createPdf':
+          this.finishPromise(result, this.webViewApi.createPdf(call.argument('instanceId'), call.argument('options'))); return;
+        case 'WebView.createArchive':
+          this.finishPromise(result, this.webViewApi.createArchive(call.argument('instanceId'))); return;
+        case 'WebView.setAudioMuted':
+        case 'WebView.pauseMedia':
+          this.finishPromise(result, this.webViewApi.mediaOperation(call.argument('instanceId'), call.method.substring(8), call.argument('muted') === true)); return;
+        case 'WebView.printJobState':
+          result.success(this.webViewApi.printJobState(call.argument('jobId'))); return;
+        case 'WebView.releasePrintJob':
+          this.webViewApi.releasePrintJob(call.argument('jobId')); result.success(null); return;
         case 'WebView.reload':
-          this.webViewApi.reload(call.argument('instanceId'));
+          this.finishPromise(result, this.webViewApi.reload(call.argument('instanceId')));
+          return;
+        case 'WebView.saveNavigationState':
+          this.finishPromise(result, this.webViewApi.saveNavigationState(call.argument('instanceId')));
+          return;
+        case 'WebView.restoreNavigationState':
+          this.finishPromise(result, this.webViewApi.restoreNavigationState(call.argument('instanceId'), call.argument('stateId')));
+          return;
+        case 'WebView.releaseNavigationState':
+          this.webViewApi.releaseNavigationState(call.argument('stateId'));
+          result.success(null);
+          return;
+        case 'WebView.setDocumentStartScripts':
+          this.finishPromise(result, this.webViewApi.setDocumentStartScripts(
+            call.argument('instanceId'), call.argument('scripts'), call.argument('endScripts') ?? []
+          ));
+          return;
+        case 'WebView.clearAllCache':
+          this.webViewApi.clearAllCache(call.argument('includeDiskFiles'));
           result.success(null);
           return;
         case 'WebView.clearCache':
@@ -210,25 +286,23 @@ export class OhosWebViewHostApiChannel implements MethodCallHandler {
           );
           return;
         case 'WebView.getTitle':
-          result.success(this.webViewApi.getTitle(call.argument('instanceId')));
+          this.finishPromise(result, this.webViewApi.getTitle(call.argument('instanceId')));
           return;
         case 'WebView.scrollTo':
-          this.webViewApi.scrollTo(call.argument('instanceId'), call.argument('x'), call.argument('y'));
-          result.success(null);
+          this.finishPromise(result, this.webViewApi.scrollTo(call.argument('instanceId'), call.argument('x'), call.argument('y')));
           return;
         case 'WebView.scrollBy':
-          this.webViewApi.scrollBy(call.argument('instanceId'), call.argument('x'), call.argument('y'));
-          result.success(null);
+          this.finishPromise(result, this.webViewApi.scrollBy(call.argument('instanceId'), call.argument('x'), call.argument('y')));
           return;
         case 'WebView.getScrollX':
-          result.success(this.webViewApi.getScrollX(call.argument('instanceId')));
+          this.finishPromise(result, this.webViewApi.getScrollX(call.argument('instanceId')));
           return;
         case 'WebView.getScrollY':
-          result.success(this.webViewApi.getScrollY(call.argument('instanceId')));
+          this.finishPromise(result, this.webViewApi.getScrollY(call.argument('instanceId')));
           return;
         case 'WebView.getScrollPosition': {
-          const point: WebViewPoint = this.webViewApi.getScrollPosition(call.argument('instanceId'));
-          result.success(point.toArray());
+          this.finishPromise(result, this.webViewApi.getScrollPosition(call.argument('instanceId'))
+            .then((point: WebViewPoint) => point.toArray()));
           return;
         }
         case 'WebView.setWebContentsDebuggingEnabled':
@@ -240,10 +314,11 @@ export class OhosWebViewHostApiChannel implements MethodCallHandler {
           result.success(null);
           return;
         case 'WebView.addJavaScriptChannel':
-          this.finishPromise(result, this.webViewApi.addJavaScriptChannel(
+          this.webViewApi.addJavaScriptChannel(
             call.argument('instanceId'),
             call.argument('javaScriptChannelInstanceId')
-          ));
+          );
+          result.success(null);
           return;
         case 'WebView.removeJavaScriptChannel':
           this.webViewApi.removeJavaScriptChannel(
@@ -254,6 +329,10 @@ export class OhosWebViewHostApiChannel implements MethodCallHandler {
           return;
         case 'WebView.setDownloadListener':
           this.webViewApi.setDownloadListener(call.argument('instanceId'), call.argument('listenerInstanceId'));
+          result.success(null);
+          return;
+        case 'WebView.setDownloadDelegate':
+          this.webViewApi.setDownloadDelegate(call.argument('instanceId'), call.argument('enabled'));
           result.success(null);
           return;
         case 'WebView.setWebChromeClient':
@@ -294,7 +373,7 @@ export class OhosWebViewHostApiChannel implements MethodCallHandler {
           result.success(null);
           return;
         case 'WebStorage.deleteAllData':
-          this.webStorageApi.deleteAllData(call.argument('instanceId'));
+          this.webStorageApi.deleteAllData(call.argument('instanceId'), call.argument('incognito') ?? false);
           result.success(null);
           return;
         case 'PermissionRequest.grant':
@@ -377,15 +456,25 @@ export class OhosWebViewHostApiChannel implements MethodCallHandler {
         result.success(null);
         return;
       case 'WebSettings.setJavaScriptEnabled':
-        this.webSettingsApi.setJavaScriptEnabled(instanceId, value as boolean);
-        result.success(null);
+        this.finishPromise(result, this.webSettingsApi.setJavaScriptEnabled(instanceId, value as boolean));
         return;
       case 'WebSettings.setUserAgentString':
-        this.webSettingsApi.setUserAgentString(instanceId, value as string);
-        result.success(null);
+        this.finishPromise(result, this.webSettingsApi.setUserAgentString(instanceId, value as string | null));
         return;
       case 'WebSettings.setMediaPlaybackRequiresUserGesture':
         this.webSettingsApi.setMediaPlaybackRequiresUserGesture(instanceId, value as boolean);
+        result.success(null);
+        return;
+      case 'WebSettings.setVerticalScrollBarEnabled':
+        this.webSettingsApi.setVerticalScrollBarEnabled(instanceId, value as boolean);
+        result.success(null);
+        return;
+      case 'WebSettings.setHorizontalScrollBarEnabled':
+        this.webSettingsApi.setHorizontalScrollBarEnabled(instanceId, value as boolean);
+        result.success(null);
+        return;
+      case 'WebSettings.setOverScrollEnabled':
+        this.webSettingsApi.setOverScrollEnabled(instanceId, value as boolean);
         result.success(null);
         return;
       case 'WebSettings.setSupportZoom':

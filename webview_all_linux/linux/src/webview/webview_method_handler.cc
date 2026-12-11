@@ -1,4 +1,5 @@
 #include "common/method_channel_utils.h"
+#include "platform/webview_clip.h"
 #include "webview/download_policy.h"
 #include "webview/webview_internal.h"
 
@@ -27,7 +28,9 @@ typedef struct {
   WebKitWebView *web_view;
   FlMethodCall *method_call;
   SoupSession *session;
+  SoupCookieJar *cookie_jar;
   SoupMessage *message;
+  GCancellable *cancellable;
   gchar *url;
 } PendingSoupLoadRequest;
 
@@ -66,20 +69,27 @@ GtkWidget *ensure_clip_container(LinuxWebView *webview, GtkOverlay *overlay) {
     return webview->clip_container;
   }
 
-  GtkWidget *container = gtk_layout_new(nullptr, nullptr);
-  gtk_widget_set_halign(container, GTK_ALIGN_START);
-  gtk_widget_set_valign(container, GTK_ALIGN_START);
-  gtk_widget_set_hexpand(container, FALSE);
-  gtk_widget_set_vexpand(container, FALSE);
-  g_object_set_data(G_OBJECT(container), kLinuxWebViewInstanceKey, webview);
+  GtkWidget *container = create_linux_webview_clip_container();
+  GtkWidget *host = create_linux_webview_clip_host(container, overlay);
+  gtk_widget_set_halign(host, GTK_ALIGN_START);
+  gtk_widget_set_valign(host, GTK_ALIGN_START);
+  gtk_widget_set_hexpand(host, FALSE);
+  gtk_widget_set_vexpand(host, FALSE);
+  g_object_set_data(G_OBJECT(host), kLinuxWebViewInstanceKey, webview);
   webview->clip_container = container;
+  webview->clip_host = host;
   g_object_add_weak_pointer(
       G_OBJECT(container),
       reinterpret_cast<gpointer *>(&webview->clip_container));
+  g_object_add_weak_pointer(
+      G_OBJECT(host), reinterpret_cast<gpointer *>(&webview->clip_host));
 
   gtk_layout_put(GTK_LAYOUT(container), GTK_WIDGET(webview->web_view), 0, 0);
-  gtk_overlay_add_overlay(overlay, container);
-  gtk_overlay_set_overlay_pass_through(overlay, container, FALSE);
+  gtk_overlay_add_overlay(overlay, host);
+  // WebKit owns an input window of its own. Let the overlay's auxiliary
+  // window pass uncovered areas through to Flutter instead of swallowing
+  // events at rounded corners; WebKit's child still receives page input.
+  gtk_overlay_set_overlay_pass_through(overlay, host, TRUE);
   return container;
 }
 
@@ -224,7 +234,9 @@ void destroy_pending_soup_load_request(PendingSoupLoadRequest *pending) {
   g_clear_object(&pending->web_view);
   g_clear_object(&pending->method_call);
   g_clear_object(&pending->session);
+  g_clear_object(&pending->cookie_jar);
   g_clear_object(&pending->message);
+  g_clear_object(&pending->cancellable);
   g_free(pending->url);
   g_free(pending);
 }
@@ -296,6 +308,13 @@ void soup_load_request_cb(GObject *source_object, GAsyncResult *result,
   GBytes *bytes =
       soup_session_send_and_read_finish(pending->session, result, &error);
 
+  if (g_cancellable_is_cancelled(pending->cancellable)) {
+    g_clear_error(&error);
+    if (bytes) g_bytes_unref(bytes);
+    respond(pending->method_call, success_response());
+    destroy_pending_soup_load_request(pending);
+    return;
+  }
   if (error != nullptr) {
     respond(pending->method_call,
             error_response("load_request_error", error->message));
@@ -315,21 +334,78 @@ void soup_load_request_cb(GObject *source_object, GAsyncResult *result,
   if (webview != nullptr) {
     emit_soup_http_error(webview, pending->message, pending->url);
 
+    // The custom request shares browser cookies, including HttpOnly cookies,
+    // and writes response cookies back to the same WebKit profile.
+    WebKitCookieManager *manager = webkit_web_context_get_cookie_manager(
+        webkit_web_view_get_context(pending->web_view));
+    GSList *cookies = soup_cookies_from_response(pending->message);
+    for (GSList *entry = cookies; entry; entry = entry->next) {
+      webkit_cookie_manager_add_cookie(manager,
+                                       static_cast<SoupCookie *>(entry->data),
+                                       nullptr, nullptr, nullptr);
+    }
+    g_slist_free_full(cookies,
+                      reinterpret_cast<GDestroyNotify>(soup_cookie_free));
+
     SoupMessageHeaders *response_headers =
         soup_message_get_response_headers(pending->message);
     const gchar *mime_type =
         response_headers == nullptr
             ? nullptr
             : soup_message_headers_get_content_type(response_headers, nullptr);
-    webkit_web_view_load_bytes(
-        pending->web_view, bytes,
-        mime_type != nullptr ? mime_type : "application/octet-stream", nullptr,
-        pending->url);
+    if (!webview->download_policy->HandleResponseData(bytes,
+                                                      pending->message)) {
+      webkit_web_view_load_bytes(
+          pending->web_view, bytes,
+          mime_type != nullptr ? mime_type : "application/octet-stream",
+          nullptr, pending->url);
+    }
   }
 
   g_bytes_unref(bytes);
   respond(pending->method_call, success_response());
   destroy_pending_soup_load_request(pending);
+}
+
+void soup_request_cookies_cb(GObject *source, GAsyncResult *result,
+                             gpointer data) {
+  auto *pending = static_cast<PendingSoupLoadRequest *>(data);
+  GError *error = nullptr;
+  GList *cookies = webkit_cookie_manager_get_cookies_finish(
+      WEBKIT_COOKIE_MANAGER(source), result, &error);
+  if (g_cancellable_is_cancelled(pending->cancellable)) {
+    g_clear_error(&error);
+    g_list_free_full(cookies,
+                     reinterpret_cast<GDestroyNotify>(soup_cookie_free));
+    respond(pending->method_call, success_response());
+    destroy_pending_soup_load_request(pending);
+    return;
+  }
+  if (error) {
+    respond(pending->method_call,
+            error_response("load_request_error", error->message));
+    g_clear_error(&error);
+    destroy_pending_soup_load_request(pending);
+    return;
+  }
+  for (GList *entry = cookies; entry; entry = entry->next) {
+    // Adding transfers ownership to the jar. It also handles response cookies
+    // and redirect scoping instead of copying a Cookie header across origins.
+    soup_cookie_jar_add_cookie(pending->cookie_jar,
+                               static_cast<SoupCookie *>(entry->data));
+  }
+  g_list_free(cookies);
+  if (!g_object_get_data(G_OBJECT(pending->web_view),
+                         kLinuxWebViewInstanceKey)) {
+    respond(
+        pending->method_call,
+        error_response("load_request_error", "The WebView has been disposed."));
+    destroy_pending_soup_load_request(pending);
+    return;
+  }
+  soup_session_send_and_read_async(pending->session, pending->message,
+                                   G_PRIORITY_DEFAULT, pending->cancellable,
+                                   soup_load_request_cb, pending);
 }
 
 void load_request_with_soup(WebKitWebView *web_view, FlMethodCall *method_call,
@@ -348,6 +424,11 @@ void load_request_with_soup(WebKitWebView *web_view, FlMethodCall *method_call,
   SoupMessageHeaders *request_headers =
       soup_message_get_request_headers(message);
   append_headers_from_value(request_headers, headers);
+  // CookieJar replaces Cookie headers on every send. Preserve an explicitly
+  // supplied header; only use profile cookies when the caller did not set one.
+  if (soup_message_headers_get_one(request_headers, "Cookie") != nullptr) {
+    soup_message_disable_feature(message, SOUP_TYPE_COOKIE_JAR);
+  }
 
   GBytes *body = body_bytes_from_value(body_value);
   if (body != nullptr) {
@@ -363,15 +444,29 @@ void load_request_with_soup(WebKitWebView *web_view, FlMethodCall *method_call,
   }
 
   PendingSoupLoadRequest *pending = g_new0(PendingSoupLoadRequest, 1);
+  auto *owner = static_cast<LinuxWebView *>(
+      g_object_get_data(G_OBJECT(web_view), kLinuxWebViewInstanceKey));
+  if (owner) cancel_linux_load_request(owner);
+  pending->cancellable = g_cancellable_new();
+  if (owner)
+    owner->pending_load_request =
+        G_CANCELLABLE(g_object_ref(pending->cancellable));
   pending->web_view = WEBKIT_WEB_VIEW(g_object_ref(web_view));
   pending->method_call = FL_METHOD_CALL(g_object_ref(method_call));
-  pending->session = soup_session_new();
+  pending->session = soup_session_new_with_options(
+      "user-agent",
+      webkit_settings_get_user_agent(webkit_web_view_get_settings(web_view)),
+      nullptr);
+  pending->cookie_jar = soup_cookie_jar_new();
+  soup_session_add_feature(pending->session,
+                           SOUP_SESSION_FEATURE(pending->cookie_jar));
   pending->message = SOUP_MESSAGE(g_object_ref(message));
   pending->url = g_strdup(url);
 
-  soup_session_send_and_read_async(pending->session, message,
-                                   G_PRIORITY_DEFAULT, nullptr,
-                                   soup_load_request_cb, pending);
+  WebKitCookieManager *manager = webkit_web_context_get_cookie_manager(
+      webkit_web_view_get_context(web_view));
+  webkit_cookie_manager_get_cookies(manager, url, pending->cancellable,
+                                    soup_request_cookies_cb, pending);
   g_object_unref(message);
 }
 
@@ -415,10 +510,19 @@ void web_resource_get_data_finished_cb(GObject *object, GAsyncResult *result,
 
 } // namespace
 
+void cancel_linux_load_request(LinuxWebView *view) {
+  if (view->pending_load_request) {
+    g_cancellable_cancel(view->pending_load_request);
+    g_clear_object(&view->pending_load_request);
+  }
+}
+
 void instance_method_call_cb(FlMethodChannel *channel,
                              FlMethodCall *method_call, gpointer user_data) {
   LinuxWebView *webview = static_cast<LinuxWebView *>(user_data);
   const gchar *method = fl_method_call_get_name(method_call);
+  if (handle_browser_method(webview, method_call)) return;
+  if (handle_network_method(webview, method_call)) return;
   FlValue *args = fl_method_call_get_args(method_call);
 
   if (strcmp(method, "setFrame") == 0) {
@@ -428,6 +532,39 @@ void instance_method_call_cb(FlMethodChannel *channel,
     if (frame_sequence <= webview->frame_sequence) {
       respond(method_call, success_response());
       return;
+    }
+    std::vector<LinuxRoundedClip> rounded_clips;
+    FlValue *clip_values = fl_value_lookup_string(args, "roundedClips");
+    if (clip_values != nullptr) {
+      bool valid = fl_value_get_type(clip_values) == FL_VALUE_TYPE_LIST;
+      for (size_t index = 0;
+           valid && index < fl_value_get_length(clip_values); ++index) {
+        FlValue *item = fl_value_get_list_value(clip_values, index);
+        valid = fl_value_get_type(item) == FL_VALUE_TYPE_LIST &&
+                fl_value_get_length(item) == 12;
+        LinuxRoundedClip clip{};
+        for (size_t field = 0; valid && field < clip.size(); ++field) {
+          FlValue *value = fl_value_get_list_value(item, field);
+          if (fl_value_get_type(value) == FL_VALUE_TYPE_FLOAT) {
+            clip[field] = fl_value_get_float(value);
+          } else if (fl_value_get_type(value) == FL_VALUE_TYPE_INT) {
+            clip[field] = static_cast<double>(fl_value_get_int(value));
+          } else {
+            valid = false;
+          }
+          valid = valid && std::isfinite(clip[field]) &&
+                  (field < 4 || clip[field] >= 0);
+        }
+        valid = valid && clip[2] > clip[0] && clip[3] > clip[1];
+        if (valid) {
+          rounded_clips.push_back(clip);
+        }
+      }
+      if (!valid) {
+        respond(method_call,
+                error_response("invalid_frame", "Invalid rounded clip geometry."));
+        return;
+      }
     }
     if (webview->clip_container == nullptr) {
       GtkOverlay *overlay = ensure_overlay(webview->plugin);
@@ -478,17 +615,32 @@ void instance_method_call_cb(FlMethodChannel *channel,
     webview->clip_height = clip_bottom > clip_top
                                ? clamp_int64_to_gint(clip_bottom - clip_top)
                                : 0;
+    g_clear_pointer(&webview->clip_region, cairo_region_destroy);
+    if (!rounded_clips.empty()) {
+      webview->clip_region = create_linux_webview_clip_region(
+          webview->clip_x, webview->clip_y, webview->clip_width,
+          webview->clip_height, rounded_clips);
+    }
     webview->visible = map_lookup_bool(args, "visible", TRUE) &&
                        webview->frame_width > 0 && webview->frame_height > 0 &&
-                       webview->clip_width > 0 && webview->clip_height > 0;
+                       webview->clip_width > 0 && webview->clip_height > 0 &&
+                       (webview->clip_region == nullptr ||
+                        (cairo_region_status(webview->clip_region) ==
+                             CAIRO_STATUS_SUCCESS &&
+                         !cairo_region_is_empty(webview->clip_region)));
     gtk_widget_set_halign(widget, GTK_ALIGN_START);
     gtk_widget_set_valign(widget, GTK_ALIGN_START);
     gtk_widget_set_size_request(widget, webview->frame_width,
                                 webview->frame_height);
     GtkWidget *clip_container = webview->clip_container;
+    GtkWidget *clip_host = webview->clip_host;
+    // Apply the same local region to visual clipping and event routing. The
+    // widget APIs retain it across realization and only shape this child;
+    // never shape the application window or its parent.
+    set_linux_webview_clip(clip_container, webview->clip_region);
     // Keep WebKit at the full Flutter widget size and move it inside a smaller
     // GtkLayout viewport. Resizing WebKit to the clip would reflow the page.
-    gtk_widget_set_size_request(clip_container, webview->clip_width,
+    gtk_widget_set_size_request(clip_host, webview->clip_width,
                                 webview->clip_height);
     gtk_layout_set_size(GTK_LAYOUT(clip_container), webview->clip_width,
                         webview->clip_height);
@@ -503,10 +655,21 @@ void instance_method_call_cb(FlMethodChannel *channel,
     }
     if (webview->visible) {
       gtk_widget_show(widget);
-      gtk_widget_show(clip_container);
     } else {
       release_linux_webview_focus(webview);
-      gtk_widget_hide(clip_container);
+    }
+    gtk_widget_set_visible(clip_container, webview->visible);
+    if (clip_host != clip_container) {
+      // Keep the Wayland subsurface mapped. Recreating its role on show
+      // would stack it above the other WebViews in the application window.
+      cairo_region_t *hidden_region =
+          webview->visible ? nullptr : cairo_region_create();
+      gtk_widget_input_shape_combine_region(
+          clip_host, webview->visible ? webview->clip_region : hidden_region);
+      g_clear_pointer(&hidden_region, cairo_region_destroy);
+      if (!webview->visible) {
+        gtk_widget_queue_draw(clip_host);
+      }
     }
     schedule_flutter_view_input_region_update(webview->plugin);
     respond(method_call, success_response());
@@ -632,15 +795,30 @@ void instance_method_call_cb(FlMethodChannel *channel,
 
   if (strcmp(method, "runJavaScript") == 0 ||
       strcmp(method, "runJavaScriptReturningResult") == 0) {
-    evaluate_javascript(webview->web_view, map_lookup_string(args, "script"),
-                        method_call);
+    const gchar *source = map_lookup_string(args, "script");
+    // The void API must not fail when WebKit cannot serialize the expression's
+    // value (for example, a Promise). Keep synchronous script errors
+    // observable.
+    g_autofree gchar *discard_result =
+        strcmp(method, "runJavaScript") == 0
+            ? g_strconcat(source, "\n;void 0;", nullptr)
+            : nullptr;
+    evaluate_javascript(webview->web_view,
+                        discard_result != nullptr ? discard_result : source,
+                        method_call, map_lookup_string(args, "worldName"));
     return;
   }
 
   if (strcmp(method, "addJavaScriptChannel") == 0) {
     const gchar *name = map_lookup_string(args, "name");
-    if (!webkit_user_content_manager_register_script_message_handler(
-            webview->content_manager, name)) {
+    const gchar *world = map_lookup_string(args, "worldName");
+    const gboolean registered =
+        world == nullptr
+            ? webkit_user_content_manager_register_script_message_handler(
+                  webview->content_manager, name)
+            : webkit_user_content_manager_register_script_message_handler_in_world(
+                  webview->content_manager, name, world);
+    if (!registered) {
       respond(method_call, error_response("channel_error",
                                           "Failed to register JS channel."));
       return;
@@ -659,6 +837,9 @@ void instance_method_call_cb(FlMethodChannel *channel,
                         GINT_TO_POINTER(1));
     g_hash_table_insert(webview->js_channel_signal_ids, g_strdup(name),
                         GUINT_TO_POINTER(signal_id));
+    if (world != nullptr)
+      g_hash_table_insert(webview->js_channel_worlds, g_strdup(name),
+                          g_strdup(world));
     rebuild_user_scripts(webview);
     respond(method_call, success_response());
     return;
@@ -673,8 +854,16 @@ void instance_method_call_cb(FlMethodChannel *channel,
                                   GPOINTER_TO_UINT(signal_id_ptr));
       g_hash_table_remove(webview->js_channel_signal_ids, name);
     }
-    webkit_user_content_manager_unregister_script_message_handler(
-        webview->content_manager, name);
+    const gchar *world = static_cast<const gchar *>(
+        g_hash_table_lookup(webview->js_channel_worlds, name));
+    if (world != nullptr) {
+      webkit_user_content_manager_unregister_script_message_handler_in_world(
+          webview->content_manager, name, world);
+      g_hash_table_remove(webview->js_channel_worlds, name);
+    } else {
+      webkit_user_content_manager_unregister_script_message_handler(
+          webview->content_manager, name);
+    }
     g_hash_table_remove(webview->js_channels, name);
     rebuild_user_scripts(webview);
     respond(method_call, success_response());
@@ -690,12 +879,23 @@ void instance_method_call_cb(FlMethodChannel *channel,
                              "A script identifier and source are required."));
       return;
     }
-    WebKitUserScript *script = webkit_user_script_new(
-        source,
-        map_lookup_bool(args, "mainFrameOnly", TRUE)
-            ? WEBKIT_USER_CONTENT_INJECT_TOP_FRAME
-            : WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-        WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
+    const auto frames = map_lookup_bool(args, "mainFrameOnly", TRUE)
+                            ? WEBKIT_USER_CONTENT_INJECT_TOP_FRAME
+                            : WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES;
+    const auto time = map_lookup_bool(args, "documentEnd", FALSE)
+                          ? WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END
+                          : WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START;
+    const gchar *world = map_lookup_string(args, "worldName");
+    WebKitUserScript *script =
+        world == nullptr
+            ? webkit_user_script_new(source, frames, time, nullptr, nullptr)
+            : webkit_user_script_new_for_world(source, frames, time, world,
+                                               nullptr, nullptr);
+    if (script == nullptr) {
+      respond(method_call, error_response("script_error",
+                                          "Failed to create the user script."));
+      return;
+    }
     remove_user_script_from_order(webview, identifier);
     g_hash_table_insert(webview->user_scripts, g_strdup(identifier), script);
     g_ptr_array_add(webview->user_script_order, g_strdup(identifier));
@@ -808,6 +1008,31 @@ void instance_method_call_cb(FlMethodChannel *channel,
     WebKitSettings *settings = webkit_web_view_get_settings(webview->web_view);
     webkit_settings_set_enable_developer_extras(
         settings, map_lookup_bool(args, "enabled", FALSE));
+    respond(method_call, success_response());
+    return;
+  }
+
+  if (strcmp(method, "setDownloadDelegate") == 0) {
+    FlValue *enabled = map_lookup(args, "enabled");
+    if (enabled == nullptr || fl_value_get_type(enabled) != FL_VALUE_TYPE_BOOL) {
+      respond(method_call, error_response("invalid_arguments", "enabled must be a boolean"));
+      return;
+    }
+    webview->download_policy->SetDelegateEnabled(fl_value_get_bool(enabled));
+    respond(method_call, success_response());
+    return;
+  }
+
+  if (strcmp(method, "completeDownloadRequest") == 0) {
+    const gchar *id = fl_value_to_string_or_null(map_lookup(args, "id"));
+    const gchar *action = fl_value_to_string_or_null(map_lookup(args, "action"));
+    const gchar *path = fl_value_to_string_or_null(map_lookup(args, "path"));
+    const gchar *error = fl_value_to_string_or_null(map_lookup(args, "error"));
+    if (id == nullptr || action == nullptr) {
+      respond(method_call, error_response("invalid_arguments", "id and action must be strings"));
+      return;
+    }
+    webview->download_policy->Resolve(id, action, path ? path : "", error ? error : "");
     respond(method_call, success_response());
     return;
   }

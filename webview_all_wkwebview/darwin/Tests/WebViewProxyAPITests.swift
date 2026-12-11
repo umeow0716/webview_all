@@ -41,6 +41,30 @@ class WebViewProxyAPITests: XCTestCase {
     XCTAssertEqual(value, instance.configuration)
   }
 
+  @MainActor func testResourceHandlersArePerWebViewWithSharedConfiguration() throws {
+    let registrar = TestProxyApiRegistrar()
+    let api = webViewProxyAPI(forRegistrar: registrar)
+    let configuration = WKWebViewConfiguration()
+    configuration.websiteDataStore = .nonPersistent()
+    let first = try api.pigeonDelegate.pigeonDefaultConstructor(
+      pigeonApi: api, initialConfiguration: configuration)
+    let second = try api.pigeonDelegate.pigeonDefaultConstructor(
+      pigeonApi: api, initialConfiguration: configuration)
+    let firstHandler = ResourceSchemeHandler.forView(first)
+    let secondHandler = ResourceSchemeHandler.forView(second)
+    XCTAssertFalse(firstHandler === secondHandler)
+    XCTAssertNil(configuration.urlSchemeHandler(forURLScheme: ResourceSchemeHandler.scheme))
+    XCTAssertTrue(first.configuration.websiteDataStore === configuration.websiteDataStore)
+    XCTAssertTrue(second.configuration.websiteDataStore === configuration.websiteDataStore)
+    // A related or reused configuration already contains the registered router.
+    // WebKit forbids replacing it; state must remain isolated by view instead.
+    let third = try api.pigeonDelegate.pigeonDefaultConstructor(
+      pigeonApi: api, initialConfiguration: first.configuration)
+    XCTAssertFalse(ResourceSchemeHandler.forView(third) === firstHandler)
+    ResourceSchemeHandler.close(third)
+    XCTAssertTrue(ResourceSchemeHandler.existing(first) === firstHandler)
+  }
+
   #if os(iOS)
     @MainActor func testScrollView() {
       let registrar = TestProxyApiRegistrar()
@@ -265,6 +289,49 @@ class WebViewProxyAPITests: XCTestCase {
     XCTAssertEqual(resultValue as! String, "returnValue")
   }
 
+  @MainActor func testEvaluateJavaScriptDropsReplyAfterDetach() {
+    var registrar: ProxyAPIRegistrar? = TestProxyApiRegistrar()
+    weak var releasedRegistrar: ProxyAPIRegistrar?
+    releasedRegistrar = registrar
+    let api = webViewProxyAPI(forRegistrar: registrar!)
+    let instance = TestViewWKWebView()
+    instance.deferJavaScriptEvaluation = true
+
+    var replied = false
+    api.pigeonDelegate.evaluateJavaScript(
+      pigeonApi: api, pigeonInstance: instance, javaScriptString: "42",
+      completion: { _ in replied = true })
+
+    XCTAssertNotNil(instance.pendingJavaScriptReply)
+    registrar?.ignoreCallsToDart = true
+    registrar = nil
+    XCTAssertNil(releasedRegistrar)
+    instance.pendingJavaScriptReply?()
+    XCTAssertFalse(replied)
+  }
+
+  @MainActor func testClearFindMatchesDropsReplyAfterDetach() async {
+    var registrar: ProxyAPIRegistrar? = TestProxyApiRegistrar()
+    weak var releasedRegistrar: ProxyAPIRegistrar?
+    releasedRegistrar = registrar
+    let api = webViewProxyAPI(forRegistrar: registrar!)
+    let instance = TestViewWKWebView()
+    let started = expectation(description: "WebKit begins clearing the selection")
+    instance.deferJavaScriptEvaluation = true
+    instance.onDeferredJavaScriptReply = { started.fulfill() }
+
+    var replied = false
+    api.pigeonDelegate.clearFindMatches(
+      pigeonApi: api, pigeonInstance: instance, completion: { _ in replied = true })
+    await fulfillment(of: [started], timeout: 5)
+
+    registrar?.ignoreCallsToDart = true
+    registrar = nil
+    XCTAssertNil(releasedRegistrar)
+    instance.pendingJavaScriptReply?()
+    XCTAssertFalse(replied)
+  }
+
   @MainActor func testSetInspectable() {
     let registrar = TestProxyApiRegistrar()
     let api = webViewProxyAPI(forRegistrar: registrar)
@@ -371,6 +438,9 @@ class TestViewWKWebView: WKWebView {
   var setAllowsBackForwardNavigationGesturesArgs: [AnyHashable?]? = nil
   var setCustomUserAgentArgs: [AnyHashable?]? = nil
   var evaluateJavaScriptArgs: [AnyHashable?]? = nil
+  var deferJavaScriptEvaluation = false
+  var pendingJavaScriptReply: (() -> Void)?
+  var onDeferredJavaScriptReply: (() -> Void)?
   var setInspectableArgs: [AnyHashable?]? = nil
 
   override var configuration: WKWebViewConfiguration {
@@ -457,16 +527,25 @@ class TestViewWKWebView: WKWebView {
       completionHandler: (@MainActor @Sendable (Any?, (Error)?) -> Void)? = nil
     ) {
       evaluateJavaScriptArgs = [javaScriptString]
-      completionHandler?("returnValue", nil)
+      deliverJavaScriptReply { completionHandler?("returnValue", nil) }
     }
   #else
     public override func evaluateJavaScript(
       _ javaScriptString: String, completionHandler: ((Any?, Error?) -> Void)? = nil
     ) {
       evaluateJavaScriptArgs = [javaScriptString]
-      completionHandler?("returnValue", nil)
+      deliverJavaScriptReply { completionHandler?("returnValue", nil) }
     }
   #endif
+
+  private func deliverJavaScriptReply(_ reply: @escaping () -> Void) {
+    if deferJavaScriptEvaluation {
+      pendingJavaScriptReply = reply
+      onDeferredJavaScriptReply?()
+    } else {
+      reply()
+    }
+  }
 
   override var isInspectable: Bool {
     set {

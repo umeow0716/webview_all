@@ -20,6 +20,8 @@ public class WebviewAllAndroidPlugin implements FlutterPlugin, ActivityAware {
 
   private FlutterPluginBinding pluginBinding;
   private ProxyApiRegistrar proxyApiRegistrar;
+  private BrowserOperations browserOperations;
+  private ResourceBridge.Registration resourceRegistration;
 
   /**
    * Add an instance of this to {@link io.flutter.embedding.engine.plugins.PluginRegistry} to
@@ -44,14 +46,24 @@ public class WebviewAllAndroidPlugin implements FlutterPlugin, ActivityAware {
     binding
         .getPlatformViewRegistry()
         .registerViewFactory(
-            VIEW_TYPE,
-            new FlutterViewFactory(proxyApiRegistrar.getInstanceManager()));
+            VIEW_TYPE, new FlutterViewFactory(proxyApiRegistrar.getInstanceManager()));
 
     proxyApiRegistrar.setUp();
+    browserOperations = new BrowserOperations(proxyApiRegistrar, binding.getBinaryMessenger());
+    resourceRegistration =
+        new ResourceBridge.Registration(proxyApiRegistrar, binding.getBinaryMessenger());
   }
 
   @Override
   public void onDetachedFromEngine(@NonNull FlutterPluginBinding binding) {
+    if (browserOperations != null) {
+      browserOperations.close();
+      browserOperations = null;
+    }
+    if (resourceRegistration != null) {
+      resourceRegistration.close();
+      resourceRegistration = null;
+    }
     if (proxyApiRegistrar != null) {
       proxyApiRegistrar.tearDown();
       proxyApiRegistrar.getInstanceManager().stopFinalizationListener();

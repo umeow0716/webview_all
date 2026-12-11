@@ -17,8 +17,43 @@ target_compile_options(download_policy_test PRIVATE -Wall -Wextra -Werror
 
 enable_testing()
 add_test(NAME download_policy COMMAND download_policy_test)
+add_executable(message_bridge_test message_bridge_test.cc)
+target_link_libraries(message_bridge_test PRIVATE PkgConfig::WEBKIT)
+target_compile_options(message_bridge_test PRIVATE -Wall -Wextra -Werror
+  -Wno-unused-parameter)
+add_test(NAME message_bridge COMMAND message_bridge_test)
+add_executable(scroll_hook_test scroll_hook_test.cc)
+target_link_libraries(scroll_hook_test PRIVATE PkgConfig::WEBKIT)
+target_compile_options(scroll_hook_test PRIVATE -Wall -Wextra -Werror
+  -Wno-unused-parameter)
+add_test(NAME scroll_hook COMMAND scroll_hook_test)
+add_executable(environment_test
+  environment_test.cc
+  ../src/webview/webview_environment.cc
+)
+target_include_directories(environment_test PRIVATE ../src)
+target_link_libraries(environment_test PRIVATE PkgConfig::WEBKIT)
+target_compile_options(environment_test PRIVATE -Wall -Wextra -Werror
+  -Wno-unused-parameter)
+add_test(NAME environment COMMAND environment_test)
+add_executable(webview_clip_test
+  webview_clip_test.cc
+  ../src/platform/webview_clip.cc
+)
+target_link_libraries(webview_clip_test PRIVATE PkgConfig::WEBKIT)
+target_compile_options(webview_clip_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME webview_clip COMMAND webview_clip_test)
+add_executable(webview_clip_rendering_test
+  webview_clip_rendering_test.cc
+  ../src/platform/webview_clip.cc
+)
+target_link_libraries(webview_clip_rendering_test PRIVATE PkgConfig::WEBKIT)
+target_compile_options(webview_clip_rendering_test PRIVATE -Wall -Wextra -Werror
+  -Wno-unused-parameter)
+add_test(NAME webview_clip_rendering COMMAND webview_clip_rendering_test)
 # Download policy tests do not use the desktop accessibility service.
-set_tests_properties(download_policy PROPERTIES
+set_tests_properties(download_policy message_bridge scroll_hook environment
+  webview_clip webview_clip_rendering PROPERTIES
   TIMEOUT 60
   ENVIRONMENT "NO_AT_BRIDGE=1"
 )

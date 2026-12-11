@@ -272,7 +272,11 @@ class WebViewHostApiImpl extends WebViewHostApi {
 
   /// Helper method to convert instances ids to objects.
   Future<void> createFromInstance(WebView instance) {
-    return create(instanceManager.addDartCreatedInstance(instance));
+    return create(
+      instanceManager.addDartCreatedInstance(instance),
+      incognito: instance.incognito,
+      customSchemes: instance.customSchemes,
+    );
   }
 
   /// Helper method to convert the instances ids to objects.
@@ -355,6 +359,23 @@ class WebViewHostApiImpl extends WebViewHostApi {
   /// Helper method to convert instances ids to objects.
   Future<void> reloadFromInstance(WebView instance) {
     return reload(instanceManager.getIdentifier(instance)!);
+  }
+
+  /// Replaces the scripts installed in future documents of [instance].
+  Future<void> setDocumentStartScriptsFromInstance(
+    WebView instance,
+    List<String> scripts, {
+    List<String> documentEndScripts = const [],
+  }) {
+    final int? identifier = instanceManager.getIdentifier(instance);
+    if (identifier == null) {
+      throw StateError('The WebView has been released.');
+    }
+    return setDocumentStartScripts(
+      identifier,
+      scripts,
+      documentEndScripts: documentEndScripts,
+    );
   }
 
   /// Helper method to convert instances ids to objects.
@@ -594,6 +615,36 @@ class WebSettingsHostApiImpl extends WebSettingsHostApi {
     );
   }
 
+  Future<void> setVerticalScrollBarEnabledFromInstance(
+    WebSettings instance,
+    bool enabled,
+  ) {
+    return setVerticalScrollBarEnabled(
+      instanceManager.getIdentifier(instance)!,
+      enabled,
+    );
+  }
+
+  Future<void> setHorizontalScrollBarEnabledFromInstance(
+    WebSettings instance,
+    bool enabled,
+  ) {
+    return setHorizontalScrollBarEnabled(
+      instanceManager.getIdentifier(instance)!,
+      enabled,
+    );
+  }
+
+  Future<void> setOverScrollEnabledFromInstance(
+    WebSettings instance,
+    bool enabled,
+  ) {
+    return setOverScrollEnabled(
+      instanceManager.getIdentifier(instance)!,
+      enabled,
+    );
+  }
+
   /// Helper method to convert instances ids to objects.
   Future<void> setSupportZoomFromInstance(WebSettings instance, bool support) {
     return setSupportZoom(instanceManager.getIdentifier(instance)!, support);
@@ -705,17 +756,22 @@ class JavaScriptChannelFlutterApiImpl {
 
   /// Maintains instances stored to communicate with java objects.
   final InstanceManager instanceManager;
-  void postMessage(int instanceId, String message) {
+  void postMessage(int instanceId, String message, {String? sourceUrl}) {
     final JavaScriptChannel? instance = _callbackInstance<JavaScriptChannel>(
       instanceManager,
       instanceId,
       'JavaScriptChannel',
     );
     if (instance != null) {
-      _runOhosVoidCallbackSafely(
-        'JavaScript channel callback',
-        () => instance.postMessage(message),
-      );
+      _runOhosVoidCallbackSafely('JavaScript channel callback', () {
+        final void Function(String, String?)? callback =
+            instance.postMessageWithSource;
+        if (callback != null) {
+          callback(message, sourceUrl);
+        } else {
+          instance.postMessage(message);
+        }
+      });
     }
   }
 }
@@ -1219,6 +1275,25 @@ class WebChromeClientFlutterApiImpl {
 
   /// Maintains instances stored to communicate with java objects.
   final InstanceManager instanceManager;
+  void onReceivedTitle(int instanceId, int webViewInstanceId, String title) {
+    final instance = _callbackInstance<WebChromeClient>(
+      instanceManager,
+      instanceId,
+      'WebChromeClient',
+    );
+    final view = _callbackInstance<WebView>(
+      instanceManager,
+      webViewInstanceId,
+      'WebView',
+    );
+    if (instance != null && view != null) {
+      _runOhosVoidCallbackSafely(
+        'title callback',
+        () => instance.onReceivedTitle?.call(view, title),
+      );
+    }
+  }
+
   void onProgressChanged(int instanceId, int webViewInstanceId, int progress) {
     final WebChromeClient? instance = _callbackInstance<WebChromeClient>(
       instanceManager,

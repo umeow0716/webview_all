@@ -1,6 +1,9 @@
 #pragma once
+#include <flutter/encodable_value.h>
 
 #include <WebView2.h>
+#include "webview/resource_bridge.h"
+#include "webview/surface_bounds.h"
 #include <wil/com.h>
 #include <windows.ui.composition.h>
 #include <winrt/base.h>
@@ -29,7 +32,9 @@ enum class WebviewDownloadEventKind {
   DownloadStarted,
   DownloadCompleted,
   DownloadProgress,
-  DownloadCancelled
+  DownloadCancelled,
+  DownloadFailed,
+  DownloadHandedOff
 };
 
 enum class WebviewPermissionKind {
@@ -65,6 +70,26 @@ struct WebviewDownloadEvent {
   std::string resultFilePath;
   INT64 bytesReceived;
   INT64 totalBytesToReceive;
+  std::string id;
+  std::string error_code;
+  std::string description;
+  bool managed = false;
+};
+
+struct WebviewDownloadRequest {
+  std::string id;
+  std::string url;
+  std::string suggested_filename;
+  std::string mime_type;
+  std::string content_disposition;
+  INT64 content_length = -1;
+};
+
+struct WebviewDownloadDecision {
+  std::string action = "cancel";
+  std::string path;
+  std::string error_code;
+  std::string description;
 };
 
 struct WebviewCookie {
@@ -175,9 +200,10 @@ struct EventRegistrations {
   EventRegistrationToken script_dialog_opening_token_{};
   EventRegistrationToken devtools_protocol_event_token_{};
   EventRegistrationToken new_windows_requested_token_{};
+  EventRegistrationToken window_close_requested_token_{};
   EventRegistrationToken contains_fullscreen_element_changed_token_{};
-  EventRegistrationToken download_starting_token_{};
   EventRegistrationToken process_failed_token_{};
+  EventRegistrationToken download_starting_token_{};
 };
 
 class Webview {
@@ -209,7 +235,9 @@ public:
   typedef std::function<void(bool)> OperationCompletedCallback;
   typedef std::function<void(bool supported, bool success)>
       WebsiteDataClearedCallback;
-  typedef std::function<void(const std::string &)> WebMessageReceivedCallback;
+  typedef std::function<void(const std::string &message,
+                            const std::string &source)>
+      WebMessageReceivedCallback;
   typedef std::function<void(WebviewPermissionState state)>
       WebviewPermissionRequestedCompleter;
   typedef std::function<void(bool allow)> WebviewNavigationRequestedCompleter;
@@ -239,11 +267,14 @@ public:
   typedef std::function<void(const WebviewJavaScriptDialogRequest &request,
                              WebviewJavaScriptDialogCompleter completer)>
       JavaScriptDialogRequestedCallback;
-  typedef std::function<void(COREWEBVIEW2_PROCESS_FAILED_KIND kind)>
-      ProcessFailedCallback;
   typedef std::function<void(bool contains_fullscreen_element)>
       ContainsFullScreenElementChangedCallback;
   typedef std::function<void(WebviewDownloadEvent)> DownloadEventCallback;
+  typedef std::function<void(WebviewDownloadDecision)>
+      DownloadRequestedCompleter;
+  typedef std::function<void(const WebviewDownloadRequest &,
+                             DownloadRequestedCompleter)>
+      DownloadRequestedCallback;
   typedef std::function<void(bool success, bool had_cookies)>
       CookiesClearedCallback;
   typedef std::function<void(bool success, std::vector<WebviewCookie> cookies)>
@@ -256,9 +287,12 @@ public:
   }
 
   bool IsValid() { return is_valid_; }
+  wil::com_ptr<ICoreWebView2Profile> GetProfile() const;
+  static bool IsProfileActive(const std::wstring& path, const Webview* excluding = nullptr);
+  static wil::unique_handle AcquireProfileDeletionLock(const std::wstring& path);
 
-  HRESULT SetSurfaceSize(size_t width, size_t height, float scale_factor);
-  HRESULT SetSurfaceOffset(double offset_x, double offset_y);
+  HRESULT SetSurfaceSize(double width, double height, float scale_factor,
+                         std::optional<SurfaceOrigin> origin);
   HRESULT SetVisible(bool visible);
   HRESULT SetFocus(bool focused, COREWEBVIEW2_MOVE_FOCUS_REASON reason);
   void NotifyParentWindowPositionChanged();
@@ -272,8 +306,50 @@ public:
   bool LoadRequest(const std::string &url, const std::string &method,
                    const std::string &headers,
                    const std::vector<uint8_t> *body);
-  void LoadStringContent(const std::string &content);
+  HRESULT LoadStringContent(const std::string &content);
   bool Stop();
+  void NavigateToHistoryEntry(int64_t entry_id,
+                              ScriptExecutedCallback callback);
+  void CallBrowserProtocol(const std::string &method, const std::string &params,
+                           ScriptExecutedCallback callback);
+  bool SupportsFind();
+  bool ShowPrintUI();
+  bool SetNativeContextMenus(bool enabled);
+  bool SetAudioMuted(bool muted);
+  bool SupportsAudioMuting();
+  HRESULT ConfigureNetworkBridge(
+      flutter::BinaryMessenger* messenger,
+      const std::function<bool()>& messenger_available,
+      const flutter::EncodableMap& configuration);
+  HRESULT ConfigureContentRules(const flutter::EncodableList& rules);
+  bool SupportsPdf();
+  bool SupportsNewWindows();
+  void SetNewWindowDelegateEnabled(bool enabled);
+  bool CompleteNewWindow(const std::string &id, Webview *child);
+  using NewWindowCallback =
+      std::function<void(const std::string &, const std::string &, bool)>;
+  void OnNewWindowRequested(NewWindowCallback callback) {
+    new_window_callback_ = std::move(callback);
+  }
+  void OnWindowCloseRequested(std::function<void()> callback) {
+    window_close_callback_ = std::move(callback);
+  }
+  void OnProcessFailed(std::function<void(int)> callback) {
+    process_failed_callback_ = std::move(callback);
+  }
+  using CaptureCallback =
+      std::function<void(std::vector<uint8_t>, const std::string &)>;
+  struct PdfOptions {
+    double width, height, top, bottom, left, right;
+    bool landscape;
+  };
+  void CapturePage(bool pdf, CaptureCallback callback,
+                   std::optional<PdfOptions> options = std::nullopt);
+  using FindCallback =
+      std::function<void(bool available, int count, int active)>;
+  void FindText(const std::string &text, bool forward, bool case_sensitive,
+                FindCallback callback);
+  void ClearFind();
   bool Reload();
   bool GoBack();
   bool GoForward();
@@ -296,6 +372,7 @@ public:
   bool ClearCache();
   void ClearLocalStorage(OperationCompletedCallback callback);
   void ClearAllWebsiteData(WebsiteDataClearedCallback callback);
+  void ClearWebsiteData(uint64_t kinds, WebsiteDataClearedCallback callback);
   bool SetCacheDisabled(bool disabled);
   void SetPopupWindowPolicy(WebviewPopupWindowPolicy policy);
   void SetNavigationRequestCallbacksEnabled(bool enabled);
@@ -309,6 +386,11 @@ public:
   HRESULT SetDevToolsEnabled(bool enabled);
   HRESULT SetBrowserAcceleratorKeysEnabled(bool enabled);
   HRESULT SetDownloadsEnabled(bool enabled);
+  HRESULT SetDownloadDelegateEnabled(bool enabled);
+  HRESULT ConfigureResources(flutter::BinaryMessenger *messenger,
+                             const std::function<bool()>& messenger_available,
+                             const std::string &channel, const std::string &host,
+                             bool enabled, UINT request_timeout_millis);
   bool OpenDevTools();
   bool SetBackgroundColor(int32_t color);
   bool SetZoomFactor(double factor);
@@ -317,12 +399,14 @@ public:
   void SetJavaScriptDialogCallbacksEnabled(bool alert, bool confirm,
                                            bool prompt);
 
-  bool SetVirtualHostNameMapping(const std::string &hostName,
-                                 const std::string &path,
-                                 WebviewHostResourceAccessKind accessKind);
-  bool ClearVirtualHostNameMapping(const std::string &hostName);
+  HRESULT SetVirtualHostNameMapping(const std::string &hostName,
+                                   const std::string &path,
+                                   WebviewHostResourceAccessKind accessKind);
+  HRESULT ClearVirtualHostNameMapping(const std::string &hostName);
 
-  void UpdateDownloadProgress(ICoreWebView2DownloadOperation *download);
+  void OnDownloadRequested(DownloadRequestedCallback callback) {
+    download_requested_callback_ = std::move(callback);
+  }
 
   void OnUrlChanged(UrlChangedCallback callback) {
     url_changed_callback_ = std::move(callback);
@@ -391,9 +475,6 @@ public:
   void OnSslAuthError(SslAuthErrorCallback callback) {
     ssl_auth_error_callback_ = std::move(callback);
   }
-  void OnProcessFailed(ProcessFailedCallback callback) {
-    process_failed_callback_ = std::move(callback);
-  }
 
   void OnJavaScriptDialogRequested(JavaScriptDialogRequestedCallback callback) {
     java_script_dialog_requested_callback_ = std::move(callback);
@@ -412,6 +493,8 @@ private:
   struct LifetimeState {
     Webview *owner = nullptr;
   };
+  struct PendingDownload;
+  struct ActiveDownload;
 
   struct PendingNetworkNavigationPolicy {
     std::string url;
@@ -422,17 +505,20 @@ private:
   };
 
   HWND parent_window_;
+  wil::unique_handle managed_profile_lock_;
+  std::wstring managed_profile_path_;
   bool is_valid_ = false;
   float scale_factor_ = 1.0;
-  size_t surface_width_ = 1280;
-  size_t surface_height_ = 720;
-  double surface_offset_x_ = 0.0;
-  double surface_offset_y_ = 0.0;
-  bool surface_geometry_anchored_ = false;
+  double rasterization_scale_ = 1.0;
+  double surface_width_ = 1280;
+  double surface_height_ = 720;
+  std::optional<SurfaceOrigin> surface_origin_;
+  bool surface_visible_ = false;
   bool owns_mouse_capture_ = false;
   wil::com_ptr<ICoreWebView2CompositionController> composition_controller_;
   wil::com_ptr<ICoreWebView2Controller3> webview_controller_;
   wil::com_ptr<ICoreWebView2> webview_;
+  std::unique_ptr<ResourceBridgeWindows> resource_bridge_;
   wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver>
       devtools_protocol_event_receiver_;
   wil::com_ptr<ICoreWebView2Settings> settings_;
@@ -455,6 +541,10 @@ private:
       captured_web_resource_responses_;
   std::deque<uint64_t> captured_web_resource_response_order_;
   bool downloads_enabled_ = true;
+  bool download_delegate_enabled_ = false;
+  uint64_t next_download_id_ = 0;
+  std::map<std::string, std::shared_ptr<PendingDownload>> pending_downloads_;
+  std::map<std::string, std::shared_ptr<ActiveDownload>> active_downloads_;
   HRESULT download_handler_result_ = E_NOINTERFACE;
   uint64_t latest_navigation_request_id_ = 0;
   size_t bypass_next_navigation_count_ = 0;
@@ -462,6 +552,14 @@ private:
   std::unordered_set<uint64_t> policy_cancelled_navigation_ids_;
   std::unordered_map<std::string, std::deque<PendingNetworkNavigationPolicy>>
       pending_network_navigation_policies_;
+  std::map<uint64_t, std::string> navigation_urls_;
+  std::unordered_set<uint64_t> download_navigation_ids_;
+  struct DeferredDownloadNavigationError {
+    std::string url;
+    UINT_PTR timer = 0;
+  };
+  std::map<uint64_t, DeferredDownloadNavigationError>
+      deferred_download_navigation_errors_;
   double horizontal_scroll_remainder_ = 0.0;
   double vertical_scroll_remainder_ = 0.0;
   WebviewPointerButton last_click_button_ = WebviewPointerButton::None;
@@ -469,6 +567,37 @@ private:
   POINT last_click_pos_{};
   std::shared_ptr<LifetimeState> lifetime_state_ =
       std::make_shared<LifetimeState>();
+  struct PendingWindow {
+    wil::com_ptr<ICoreWebView2NewWindowRequestedEventArgs> args;
+    wil::com_ptr<ICoreWebView2Deferral> deferral;
+    UINT_PTR timeout = 0;
+  };
+  std::map<std::string, std::shared_ptr<PendingWindow>> pending_windows_;
+  uint64_t next_window_id_ = 0;
+  bool new_window_delegate_enabled_ = false;
+  bool window_target_available_ = true;
+  NewWindowCallback new_window_callback_;
+  std::function<void()> window_close_callback_;
+  struct PendingCapture {
+    CaptureCallback completion;
+    UINT_PTR timeout = 0;
+    wil::com_ptr<IStream> stream;
+  };
+  std::shared_ptr<PendingCapture> pending_capture_;
+  void CompleteCapture(std::shared_ptr<PendingCapture> request, IStream *stream,
+                       const std::string &error);
+  struct PendingFind {
+    FindCallback completion;
+    EventRegistrationToken token{};
+    bool subscribed = false;
+    UINT_PTR timeout = 0;
+  };
+  std::shared_ptr<PendingFind> pending_find_;
+  wil::com_ptr<ICoreWebView2Find> find_;
+  std::string find_text_;
+  bool find_case_sensitive_ = false;
+  void CompleteFind(std::shared_ptr<PendingFind> pending, bool available);
+  void AdvanceFind(std::shared_ptr<PendingFind> pending, bool forward);
 
   winrt::com_ptr<ABI::Windows::UI::Composition::IVisual> surface_;
 
@@ -478,6 +607,7 @@ private:
   UrlChangedCallback url_changed_callback_;
   LoadingStateChangedCallback loading_state_changed_callback_;
   DownloadEventCallback download_event_callback_;
+  DownloadRequestedCallback download_requested_callback_;
   OnLoadErrorCallback on_load_error_callback_;
   HttpResponseErrorCallback http_response_error_callback_;
   RawWebResourceRequestCallback raw_web_resource_request_callback_;
@@ -493,27 +623,42 @@ private:
   NavigationRequestedCallback navigation_requested_callback_;
   HttpAuthRequestedCallback http_auth_requested_callback_;
   SslAuthErrorCallback ssl_auth_error_callback_;
-  ProcessFailedCallback process_failed_callback_;
   JavaScriptDialogRequestedCallback java_script_dialog_requested_callback_;
   DevtoolsProtocolEventCallback devtools_protocol_event_callback_;
   ContainsFullScreenElementChangedCallback
       contains_fullscreen_element_changed_callback_;
+  std::function<void(int)> process_failed_callback_;
 
   Webview(
       wil::com_ptr<ICoreWebView2CompositionController> composition_controller,
       std::shared_ptr<WebviewHost> host, HWND parent_window,
-      winrt::com_ptr<ABI::Windows::UI::Composition::ICompositor> compositor);
+      winrt::com_ptr<ABI::Windows::UI::Composition::ICompositor> compositor,
+      bool profile_management = false);
 
   bool CreateSurface(
       winrt::com_ptr<ABI::Windows::UI::Composition::ICompositor> compositor);
-  std::optional<RECT> CalculateOffscreenBounds(size_t width, size_t height,
-                                               float scale_factor) const;
-  std::optional<RECT> CalculateAnchoredBounds(size_t width, size_t height,
-                                              float scale_factor,
-                                              double offset_x,
-                                              double offset_y) const;
-  bool UpdateControllerBounds(size_t width, size_t height, float scale_factor);
+  std::optional<RECT> CalculateControllerBounds(
+      double width, double height, float scale_factor,
+      std::optional<SurfaceOrigin> origin) const;
+  bool UpdateControllerBounds(double width, double height, float scale_factor);
   void RegisterEventHandlers();
+  void RegisterNavigationPolicyHandler();
+  void ReattachNavigationPolicyHandler();
+  void ClearDocumentOperations();
+  HRESULT StartDownload(ICoreWebView2DownloadStartingEventArgs *args);
+  void ResolveDownload(std::shared_ptr<PendingDownload> pending,
+                       const WebviewDownloadDecision &decision);
+  void TrackDownload(const std::string &id,
+                     ICoreWebView2DownloadOperation *operation, bool managed,
+                     const std::wstring &temporary_directory = {},
+                     const std::wstring &target = {});
+  void ReportDownloadState(const std::shared_ptr<ActiveDownload> &download);
+  void FinishDownload(const std::shared_ptr<ActiveDownload> &download,
+                      WebviewDownloadEventKind kind,
+                      const std::string &error_code = {},
+                      const std::string &description = {});
+  void CancelPendingDownloads();
+  void DisposeDownloads();
   void InvalidatePendingNavigationRequests();
   void MarkNavigationApproved(const std::string &url);
   bool ConsumeApprovedNavigation(const std::string &url);
