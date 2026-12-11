@@ -28,3 +28,5 @@ ancestry), then update the table above.
   download UI kept unless a download delegate is set, default HTTP
   authentication and TLS handling, mouse capture and leave forwarding.
 - Both: raw request/response capture and `setOnDownloadStart`.
+- CI: one `ci.yml` (Dart tests plus example builds). Drop upstream's
+  `verify-*.yml` and `deploy-docs.yml` when they reappear in a merge.

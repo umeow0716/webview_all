@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - docs/**
+      - '**/*.md'
+  pull_request:
+    paths-ignore:
+      - docs/**
+      - '**/*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dart:
+    name: Dart analysis and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Analyze and test
+        run: |
+          set -euo pipefail
+          packages=(
+            webview_platform_interface
+            webview_all_android
+            webview_all_wkwebview
+            webview_all_web
+            webview_all_windows
+            webview_all_linux
+            webview_all
+          )
+          # Resolve the packages of this repository against each other.
+          for package in "${packages[@]}"; do
+            {
+              echo "dependency_overrides:"
+              for other in "${packages[@]}" webview_all_ohos; do
+                if [[ "$other" != "$package" ]]; then
+                  echo "  $other: {path: ../$other}"
+                fi
+              done
+            } > "$package/pubspec_overrides.yaml"
+          done
+          for package in "${packages[@]}"; do
+            echo "::group::$package"
+            (
+              cd "$package"
+              flutter pub get
+              flutter analyze --no-fatal-infos
+              if [[ "$package" == "webview_all_web" ]]; then
+                flutter test --platform chrome
+              else
+                flutter test
+              fi
+            )
+            echo "::endgroup::"
+          done
+
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: Web, os: ubuntu-latest, command: flutter build web}
+          - {name: Android, os: ubuntu-latest, command: flutter build apk --debug}
+          - {name: Linux, os: ubuntu-latest, command: flutter build linux --debug}
+          - {name: Windows, os: windows-2022, command: flutter build windows --debug}
+          - {name: iOS, os: macos-latest, command: flutter build ios --simulator --debug}
+          - {name: macOS, os: macos-latest, command: flutter build macos --debug}
+    steps:
+      - uses: actions/checkout@v5
+      - if: matrix.name == 'Android'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - if: matrix.name == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libgtk-3-dev libwebkit2gtk-4.1-dev ninja-build
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - working-directory: webview_all/example
+        run: flutter pub get
+      - working-directory: webview_all/example
+        run: ${{ matrix.command }}
