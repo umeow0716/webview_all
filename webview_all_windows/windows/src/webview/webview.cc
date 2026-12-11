@@ -2972,9 +2972,9 @@ HRESULT Webview::SetVirtualHostNameMapping(
     break;
   }
 
-  return SUCCEEDED(webview->SetVirtualHostNameToFolderMapping(
+  return webview->SetVirtualHostNameToFolderMapping(
       util::Utf16FromUtf8(hostName).c_str(), util::Utf16FromUtf8(path).c_str(),
-      accessKindIntValue));
+      accessKindIntValue);
 }
 
 HRESULT Webview::ClearVirtualHostNameMapping(const std::string &hostName) {
@@ -2987,8 +2987,8 @@ HRESULT Webview::ClearVirtualHostNameMapping(const std::string &hostName) {
     return E_NOINTERFACE;
   }
 
-  return SUCCEEDED(webview->ClearVirtualHostNameToFolderMapping(
-      util::Utf16FromUtf8(hostName).c_str()));
+  return webview->ClearVirtualHostNameToFolderMapping(
+      util::Utf16FromUtf8(hostName).c_str());
 }
 
 HRESULT Webview::SetDownloadDelegateEnabled(bool enabled) {
