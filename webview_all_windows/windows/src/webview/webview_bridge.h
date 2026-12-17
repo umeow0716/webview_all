@@ -75,6 +75,7 @@ public:
   HRESULT SetDevToolsEnabled(bool enabled);
   HRESULT SetBrowserAcceleratorKeysEnabled(bool enabled);
   HRESULT SetDownloadsEnabled(bool enabled);
+  HRESULT SetDownloadUiVisible(bool enabled);
   bool SetBackgroundColor(int64_t color);
   bool SetZoomFactor(double zoom_factor);
   bool OpenDevTools();

@@ -212,6 +212,8 @@ abstract class WindowsWebViewHostApi {
 
   void setDownloadsEnabled(int textureId, bool enabled);
 
+  void setDownloadUiVisible(int textureId, bool enabled);
+
   void setZoomFactor(int textureId, double zoomFactor);
 
   void setPopupWindowPolicy(int textureId, int policy);

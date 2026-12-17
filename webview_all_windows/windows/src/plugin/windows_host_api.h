@@ -165,6 +165,8 @@ private:
   SetBrowserAcceleratorKeysEnabled(int64_t texture_id, bool enabled) override;
   std::optional<FlutterError> SetDownloadsEnabled(int64_t texture_id,
                                                   bool enabled) override;
+  std::optional<FlutterError> SetDownloadUiVisible(int64_t texture_id,
+                                                  bool enabled) override;
   std::optional<FlutterError> SetZoomFactor(int64_t texture_id,
                                             double zoom_factor) override;
   std::optional<FlutterError> SetPopupWindowPolicy(int64_t texture_id,

@@ -254,10 +254,18 @@ class WindowsWebViewController extends PlatformWebViewController {
     return _webviewController.setDownloadsEnabled(enabled);
   }, _windowsParams.downloadsEnabled);
 
+  late final _WebView2Setting<bool> _downloadUiVisible = _WebView2Setting<bool>((
+    bool enabled,
+  ) {
+    _throwIfDisposed();
+    return _webviewController.setDownloadUiVisible(enabled);
+  }, null);
+
   Iterable<_WebView2Setting<bool>> get _settings => <_WebView2Setting<bool>>[
     _devToolsEnabled,
     _browserAcceleratorKeysEnabled,
     _downloadsEnabled,
+    _downloadUiVisible,
   ];
   bool _canGoBack = false;
   bool _canGoForward = false;
@@ -1599,6 +1607,14 @@ ${params.functionBody}
   Future<void> setDownloadsEnabled(bool enabled) async {
     _throwIfDisposed();
     _downloadsEnabled.request(enabled);
+    await _ensureInitialized();
+  }
+
+  /// Shows or hides WebView2’s download UI for future downloads (visible by default).
+  /// Hiding it keeps downloads and start callbacks enabled.
+  Future<void> setDownloadUiVisible(bool enabled) async {
+    _throwIfDisposed();
+    _downloadUiVisible.request(enabled);
     await _ensureInitialized();
   }
 

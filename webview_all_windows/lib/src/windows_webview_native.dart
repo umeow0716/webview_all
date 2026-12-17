@@ -1200,6 +1200,14 @@ class WebviewController extends ValueNotifier<WebviewValue> {
     return _hostApi.setDownloadsEnabled(_textureId, enabled);
   }
 
+  Future<void> setDownloadUiVisible(bool enabled) async {
+    if (_isDisposed) {
+      return;
+    }
+    assert(value.isInitialized);
+    return _hostApi.setDownloadUiVisible(_textureId, enabled);
+  }
+
   /// Sets the zoom factor.
   Future<void> setZoomFactor(double zoomFactor) async {
     if (_isDisposed) {

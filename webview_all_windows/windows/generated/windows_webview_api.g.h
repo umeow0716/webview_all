@@ -530,6 +530,8 @@ public:
   SetBrowserAcceleratorKeysEnabled(int64_t texture_id, bool enabled) = 0;
   virtual std::optional<FlutterError> SetDownloadsEnabled(int64_t texture_id,
                                                           bool enabled) = 0;
+  virtual std::optional<FlutterError> SetDownloadUiVisible(int64_t texture_id,
+                                                          bool enabled) = 0;
   virtual std::optional<FlutterError> SetZoomFactor(int64_t texture_id,
                                                     double zoom_factor) = 0;
   virtual std::optional<FlutterError> SetPopupWindowPolicy(int64_t texture_id,

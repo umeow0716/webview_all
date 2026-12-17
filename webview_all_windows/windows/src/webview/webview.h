@@ -309,6 +309,7 @@ public:
   HRESULT SetDevToolsEnabled(bool enabled);
   HRESULT SetBrowserAcceleratorKeysEnabled(bool enabled);
   HRESULT SetDownloadsEnabled(bool enabled);
+  HRESULT SetDownloadUiVisible(bool enabled);
   bool OpenDevTools();
   bool SetBackgroundColor(int32_t color);
   bool SetZoomFactor(double factor);
@@ -455,6 +456,7 @@ private:
       captured_web_resource_responses_;
   std::deque<uint64_t> captured_web_resource_response_order_;
   bool downloads_enabled_ = true;
+  bool download_ui_visible_ = true;
   HRESULT download_handler_result_ = E_NOINTERFACE;
   uint64_t latest_navigation_request_id_ = 0;
   size_t bypass_next_navigation_count_ = 0;

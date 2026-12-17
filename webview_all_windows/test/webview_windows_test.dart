@@ -1694,10 +1694,12 @@ void main() {
       final devToolsValues = <bool>[];
       final acceleratorKeysValues = <bool>[];
       final downloadsValues = <bool>[];
+      final uiValues = <bool>[];
       _mockWindowsWebViewCreation(
         onSetDevToolsEnabled: devToolsValues.add,
         onSetBrowserAcceleratorKeysEnabled: acceleratorKeysValues.add,
         onSetDownloadsEnabled: downloadsValues.add,
+        onSetDownloadUiVisible: uiValues.add,
       );
 
       final controller = _createWindowsController(
@@ -1710,10 +1712,13 @@ void main() {
       await controller.setBrowserAcceleratorKeysEnabled(false);
       await controller.setDownloadsEnabled(false);
       await controller.setDownloadsEnabled(true);
+      await controller.setDownloadUiVisible(false);
+      await controller.setDownloadUiVisible(true);
 
       expect(devToolsValues, <bool>[false, true, false]);
       expect(acceleratorKeysValues, <bool>[false]);
       expect(downloadsValues, <bool>[false, true]);
+      expect(uiValues, <bool>[false, true]);
     },
   );
 
@@ -2740,6 +2745,7 @@ void _mockWindowsWebViewCreation({
   void Function()? onOpenDevTools,
   FutureOr<void> Function(bool enabled)? onSetBrowserAcceleratorKeysEnabled,
   FutureOr<void> Function(bool enabled)? onSetDownloadsEnabled,
+  FutureOr<void> Function(bool enabled)? onSetDownloadUiVisible,
   void Function(bool enabled)? onSetNavigationRequestCallbacksEnabled,
   void Function(WindowsSizeData size)? onSetSize,
   void Function(Offset offset)? onSetSurfaceOffset,
@@ -2964,6 +2970,17 @@ void _mockWindowsWebViewCreation({
     }
     return _encodePigeonSuccess();
   });
+  messenger.setMockMessageHandler(_hostApiChannel('setDownloadUiVisible'), (
+    ByteData? message,
+  ) async {
+    final args = _decodePigeonArgs(message);
+    try {
+      await onSetDownloadUiVisible?.call(args[1]! as bool);
+    } on PlatformException catch (error) {
+      return _encodePigeonError(error);
+    }
+    return _encodePigeonSuccess();
+  });
   messenger.setMockMessageHandler(
     _hostApiChannel('setJavaScriptDialogCallbacksEnabled'),
     (ByteData? message) async {
@@ -3096,6 +3113,7 @@ void _clearWindowsWebViewCreationMock() {
     null,
   );
   messenger.setMockMessageHandler(_hostApiChannel('setDownloadsEnabled'), null);
+  messenger.setMockMessageHandler(_hostApiChannel('setDownloadUiVisible'), null);
   messenger.setMockMessageHandler(
     _hostApiChannel('setJavaScriptDialogCallbacksEnabled'),
     null,

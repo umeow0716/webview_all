@@ -1177,6 +1177,9 @@ void Webview::RegisterEventHandlers() {
                 }
                 return result;
               }
+              if (!download_ui_visible_ && FAILED(args->put_Handled(TRUE))) {
+                util::LogWarning("Hiding WebView2 download UI failed.");
+              }
               wil::com_ptr<ICoreWebView2DownloadOperation> download;
               if (FAILED(args->get_DownloadOperation(download.put())) ||
                   !download) {
@@ -1965,6 +1968,14 @@ HRESULT Webview::SetDownloadsEnabled(bool enabled) {
     return download_handler_result_;
   }
   downloads_enabled_ = enabled;
+  return S_OK;
+}
+
+HRESULT Webview::SetDownloadUiVisible(bool enabled) {
+  if (!enabled && FAILED(download_handler_result_)) {
+    return download_handler_result_;
+  }
+  download_ui_visible_ = enabled;
   return S_OK;
 }
 

@@ -961,6 +961,15 @@ WindowsHostApi::SetDownloadsEnabled(int64_t texture_id, bool enabled) {
 }
 
 std::optional<webview_all_windows::FlutterError>
+WindowsHostApi::SetDownloadUiVisible(int64_t texture_id, bool enabled) {
+  auto bridge = FindBridge(texture_id);
+  if (!bridge) {
+    return InvalidIdError();
+  }
+  return SettingResult("downloadUiVisible", bridge->SetDownloadUiVisible(enabled));
+}
+
+std::optional<webview_all_windows::FlutterError>
 WindowsHostApi::SetZoomFactor(int64_t texture_id, double zoom_factor) {
   auto bridge = FindBridge(texture_id);
   if (!bridge) {

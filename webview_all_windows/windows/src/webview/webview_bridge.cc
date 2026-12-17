@@ -960,6 +960,10 @@ HRESULT WebviewBridge::SetDownloadsEnabled(bool enabled) {
   return webview_->SetDownloadsEnabled(enabled);
 }
 
+HRESULT WebviewBridge::SetDownloadUiVisible(bool enabled) {
+  return webview_->SetDownloadUiVisible(enabled);
+}
+
 bool WebviewBridge::SetBackgroundColor(int64_t color) {
   return webview_->SetBackgroundColor(static_cast<int32_t>(color));
 }
