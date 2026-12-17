@@ -10,12 +10,28 @@ import XCTest
 class UIDelegateProxyAPITests: XCTestCase {
   #if os(macOS)
     @MainActor func testUploadAcceptTypes() {
-      XCTAssertEqual(MacFileUpload.contentTypes("image/*"), [.image])
-      XCTAssertEqual(
-        MacFileUpload.contentTypes(" .PDF, image/png, VIDEO/*, audio/*, .pdf "),
-        [.pdf, .png, .movie, .audio])
-      XCTAssertTrue(MacFileUpload.contentTypes("image/*, */*").isEmpty)
-      XCTAssertTrue(MacFileUpload.contentTypes("").isEmpty)
+      XCTAssertEqual(MacUploadFilter("image/*").contentTypes, [.image])
+      let mixed = MacUploadFilter(" .PDF, image/png, VIDEO/*, audio/*, .pdf ")
+      XCTAssertEqual(mixed.contentTypes, [.png, .movie, .audio])
+      XCTAssertEqual(mixed.suffixes, [".pdf"])
+      let unrestricted = MacUploadFilter(".pdf, image/*, */*")
+      XCTAssertTrue(unrestricted.contentTypes.isEmpty)
+      XCTAssertTrue(unrestricted.suffixes.isEmpty)
+      XCTAssertTrue(MacUploadFilter("").contentTypes.isEmpty)
+    }
+
+    @MainActor func testLiteralUploadSuffixesAndMixedTypes() {
+      let filter = MacUploadFilter(".tar.gz, .QAQtest, .jpg, audio/*, application/pdf")
+      func accepts(_ name: String) -> Bool {
+        filter.panel(self, shouldEnable: URL(fileURLWithPath: "/tmp/" + name))
+      }
+      for name in ["backup.TAR.GZ", "file.qaqtest", "photo.JPG", "song.mp3", "file.pdf"] {
+        XCTAssertTrue(accepts(name), name)
+      }
+      for name in ["backup.gz", "backup.tar.gz.txt", "photo.jpeg", "fileqaqtest", "photo.png"] {
+        XCTAssertFalse(accepts(name), name)
+      }
+      XCTAssertTrue(filter.panel(self, shouldEnable: FileManager.default.temporaryDirectory))
     }
 
     @MainActor func testUploadScriptSurvivesUserScriptReset() throws {

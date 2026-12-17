@@ -13,7 +13,7 @@ class UIDelegateImpl: NSObject, WKUIDelegate {
   private var pendingFileSelections: [UUID: ([URL]?) -> Void] = [:]
 
   #if os(macOS)
-    private var uploadPanels: [UUID: NSOpenPanel] = [:]
+    private var uploadPanels: [UUID: (panel: NSOpenPanel, filter: MacUploadFilter?)] = [:]
   #endif
 
   override func responds(to selector: Selector!) -> Bool {
@@ -35,7 +35,7 @@ class UIDelegateImpl: NSObject, WKUIDelegate {
     #if os(macOS)
       let panels = Array(uploadPanels.values)
       uploadPanels.removeAll()
-      panels.forEach { $0.cancel(nil) }
+      panels.forEach { $0.panel.cancel(nil) }
     #endif
     pending.forEach { $0(nil) }
   }
@@ -61,13 +61,19 @@ class UIDelegateImpl: NSObject, WKUIDelegate {
             panel.allowsMultipleSelection = parameters.allowsMultipleSelection
             panel.canChooseDirectories = parameters.allowsDirectories
             panel.canChooseFiles = !parameters.allowsDirectories
+            var filter: MacUploadFilter?
             if panel.canChooseFiles, case .success(let accept as String) = result {
-              let types = MacFileUpload.contentTypes(accept)
-              if !types.isEmpty { panel.allowedContentTypes = types }
+              let rules = MacUploadFilter(accept)
+              if !rules.suffixes.isEmpty {
+                filter = rules  // NSOpenPanel holds its delegate weakly.
+                panel.delegate = rules
+              } else if !rules.contentTypes.isEmpty {
+                panel.allowedContentTypes = rules.contentTypes
+              }
             }
-            self.uploadPanels[request] = panel
+            self.uploadPanels[request] = (panel, filter)
             panel.beginSheetModal(for: window) { [weak self] response in
-              guard let self, let panel = self.uploadPanels.removeValue(forKey: request) else { return }
+              guard let self, let panel = self.uploadPanels.removeValue(forKey: request)?.panel else { return }
               self.pendingFileSelections.removeValue(forKey: request)?(response == .OK ? panel.urls : nil)
             }
           }

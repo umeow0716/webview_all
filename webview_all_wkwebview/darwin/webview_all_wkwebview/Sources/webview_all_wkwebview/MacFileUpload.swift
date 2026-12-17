@@ -37,19 +37,30 @@
       }
     }
 
-    static func contentTypes(_ accept: String) -> [UTType] {
+  }
+
+  final class MacUploadFilter: NSObject, NSOpenSavePanelDelegate {
+    let contentTypes: [UTType]
+    let suffixes: Set<String>
+
+    init(_ accept: String) {
+      var extensions = Set<String>()
       var types: [UTType] = []
       for token in accept.split(separator: ",") {
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let type: UTType?
         switch value {
-        case "*/*": return []
+        case "*/*":
+          contentTypes = []
+          suffixes = []
+          return
         case "image/*": type = .image
         case "video/*": type = .movie
         case "audio/*": type = .audio
         default:
           if value.hasPrefix("."), value.count > 1, !value.contains("/") {
-            type = UTType(filenameExtension: String(value.dropFirst()))
+            extensions.insert(value)
+            continue
           } else if value.contains("/"), !value.contains("*") {
             type = UTType(mimeType: value)
           } else {
@@ -58,7 +69,22 @@
         }
         if let type, !types.contains(type) { types.append(type) }
       }
-      return types
+      contentTypes = types
+      suffixes = extensions
+    }
+
+    // UTType merges .jpg and .jpeg and cannot represent .tar.gz. When any
+    // literal suffix is present, evaluate all alternatives together.
+    func panel(_ sender: Any, shouldEnable url: URL) -> Bool {
+      if url.hasDirectoryPath { return true }
+      let name = url.lastPathComponent.lowercased()
+      if suffixes.contains(where: { name.hasSuffix($0) }) { return true }
+      let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentTypeKey])
+      if values?.isDirectory == true { return true }
+      guard let type = values?.contentType ?? UTType(filenameExtension: url.pathExtension) else {
+        return false
+      }
+      return contentTypes.contains { type.conforms(to: $0) }
     }
   }
 #endif
