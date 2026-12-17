@@ -8,6 +8,28 @@ import XCTest
 @testable import webview_all_wkwebview
 
 class UIDelegateProxyAPITests: XCTestCase {
+  #if os(macOS)
+    @MainActor func testUploadAcceptTypes() {
+      XCTAssertEqual(MacFileUpload.contentTypes("image/*"), [.image])
+      XCTAssertEqual(
+        MacFileUpload.contentTypes(" .PDF, image/png, VIDEO/*, audio/*, .pdf "),
+        [.pdf, .png, .movie, .audio])
+      XCTAssertTrue(MacFileUpload.contentTypes("image/*, */*").isEmpty)
+      XCTAssertTrue(MacFileUpload.contentTypes("").isEmpty)
+    }
+
+    @MainActor func testUploadScriptSurvivesUserScriptReset() throws {
+      let registrar = TestProxyApiRegistrar()
+      let api = registrar.apiDelegate.pigeonApiWKUserContentController(registrar)
+      let controller = WKUserContentController()
+      MacFileUpload.install(in: controller)
+      MacFileUpload.install(in: controller)
+      XCTAssertEqual(controller.userScripts.count, 1)
+      try api.pigeonDelegate.removeAllUserScripts(pigeonApi: api, pigeonInstance: controller)
+      XCTAssertEqual(controller.userScripts.map { $0.source }, [MacFileUpload.script.source])
+    }
+  #endif
+
   func testPigeonDefaultConstructor() {
     let registrar = TestProxyApiRegistrar()
     let api = registrar.apiDelegate.pigeonApiWKUIDelegate(registrar)
@@ -24,7 +46,11 @@ class UIDelegateProxyAPITests: XCTestCase {
       let instance = UIDelegateImpl(api: api, registrar: registrar)
       let selector = NSSelectorFromString(
         "webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:")
-      XCTAssertFalse(instance.responds(to: selector))
+      #if os(macOS)
+        XCTAssertTrue(instance.responds(to: selector))
+      #else
+        XCTAssertFalse(instance.responds(to: selector))
+      #endif
       instance.fileSelectorEnabled = true
       XCTAssertTrue(instance.responds(to: selector))
       let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

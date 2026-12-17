@@ -57,6 +57,9 @@ class WebViewImpl: WKWebView {
     self.api = api
     self.registrar = registrar
     super.init(frame: frame, configuration: configuration)
+    #if os(macOS)
+      MacFileUpload.install(in: self.configuration.userContentController)
+    #endif
     BrowserProfiles.register(self)
     #if os(iOS)
       scrollView.contentInsetAdjustmentBehavior = .never

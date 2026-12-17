@@ -12,11 +12,19 @@ class UIDelegateImpl: NSObject, WKUIDelegate {
   var fileSelectorEnabled = false
   private var pendingFileSelections: [UUID: ([URL]?) -> Void] = [:]
 
+  #if os(macOS)
+    private var uploadPanels: [UUID: NSOpenPanel] = [:]
+  #endif
+
   override func responds(to selector: Selector!) -> Bool {
     if NSStringFromSelector(selector)
       == "webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:"
     {
-      return fileSelectorEnabled
+      #if os(macOS)
+        return true
+      #else
+        return fileSelectorEnabled
+      #endif
     }
     return super.responds(to: selector)
   }
@@ -24,16 +32,48 @@ class UIDelegateImpl: NSObject, WKUIDelegate {
   func cancelFileSelections() {
     let pending = Array(pendingFileSelections.values)
     pendingFileSelections.removeAll()
+    #if os(macOS)
+      let panels = Array(uploadPanels.values)
+      uploadPanels.removeAll()
+      panels.forEach { $0.cancel(nil) }
+    #endif
     pending.forEach { $0(nil) }
   }
 
   #if os(macOS) || compiler(>=6.1)
     @available(iOS 18.4, macOS 10.12, *)
     private func selectFiles(
-      _ parameters: WKOpenPanelParameters, completion: @escaping ([URL]?) -> Void
+      _ webView: WKWebView, _ parameters: WKOpenPanelParameters, _ frame: WKFrameInfo,
+      completion: @escaping ([URL]?) -> Void
     ) {
       let request = UUID()
       pendingFileSelections[request] = completion
+      #if os(macOS)
+        if !fileSelectorEnabled {
+          webView.evaluateJavaScript("window.takeFileAccept()", in: frame, in: MacFileUpload.world) {
+            [weak self, weak webView] result in
+            guard let self, self.pendingFileSelections[request] != nil else { return }
+            guard let window = webView?.window else {
+              self.pendingFileSelections.removeValue(forKey: request)?(nil)
+              return
+            }
+            let panel = NSOpenPanel()
+            panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+            panel.canChooseDirectories = parameters.allowsDirectories
+            panel.canChooseFiles = !parameters.allowsDirectories
+            if panel.canChooseFiles, case .success(let accept as String) = result {
+              let types = MacFileUpload.contentTypes(accept)
+              if !types.isEmpty { panel.allowedContentTypes = types }
+            }
+            self.uploadPanels[request] = panel
+            panel.beginSheetModal(for: window) { [weak self] response in
+              guard let self, let panel = self.uploadPanels.removeValue(forKey: request) else { return }
+              self.pendingFileSelections.removeValue(forKey: request)?(response == .OK ? panel.urls : nil)
+            }
+          }
+          return
+        }
+      #endif
       registrar.dispatchOnMainThread { [weak self] onFailure in
         guard let self = self else { return }
         self.api.onFileSelector(
@@ -80,7 +120,7 @@ class UIDelegateImpl: NSObject, WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping @MainActor ([URL]?) -> Void
       ) {
-        selectFiles(parameters) { values in DispatchQueue.main.async { completionHandler(values) } }
+        selectFiles(webView, parameters, frame) { values in DispatchQueue.main.async { completionHandler(values) } }
       }
     #else
       @available(macOS 10.12, *)
@@ -88,7 +128,7 @@ class UIDelegateImpl: NSObject, WKUIDelegate {
         _ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
         initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void
       ) {
-        selectFiles(parameters, completion: completionHandler)
+        selectFiles(webView, parameters, frame, completion: completionHandler)
       }
     #endif
   #endif

@@ -1,3 +1,9 @@
+## Unreleased
+
+* macOS: Open a native file picker for HTML file inputs by default. The picker
+  supports multiple files, directories and HTML `accept` filters. A custom
+  `setFileSelector` callback takes precedence until cleared.
+
 ## 1.5.5
 
 * iOS: Fix WebViews failing when reusing an engine after a scene disconnects.

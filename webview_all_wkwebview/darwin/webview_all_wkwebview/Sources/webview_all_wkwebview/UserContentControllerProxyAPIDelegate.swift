@@ -73,5 +73,9 @@ class UserContentControllerProxyAPIDelegate: PigeonApiDelegateWKUserContentContr
     pigeonApi: PigeonApiWKUserContentController, pigeonInstance: WKUserContentController
   ) throws {
     pigeonInstance.removeAllUserScripts()
+    #if os(macOS)
+      // Dart rebuilds user scripts when channels or page scripts change.
+      MacFileUpload.install(in: pigeonInstance)
+    #endif
   }
 }
