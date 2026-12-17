@@ -11,8 +11,6 @@ enum WebviewDownloadEventKind {
   downloadCompleted,
   downloadProgress,
   downloadCancelled,
-  downloadFailed,
-  downloadHandedOff,
 }
 
 /// WebView2 process failure kind.
